@@ -325,75 +325,94 @@ static bool json_bool(const char **p, bool *out) {
  * the whole C stack before the request is rejected. */
 #define JSON_MAX_NESTING 256
 
-static bool json_skip_value_depth(const char **p, int depth);
+/* Raw tool values go back on the wire. strtod also accepts NaN, hex and leading zeroes. */
+static bool json_skip_number_literal(const char **p, bool integer) {
+    const char *s = *p;
+    if (*s == '-') s++;
+    if (*s == '0') s++;
+    else {
+        if (*s < '1' || *s > '9') return false;
+        s += strspn(s, "0123456789");
+    }
+    if (!integer && *s == '.') {
+        s++;
+        size_t n = strspn(s, "0123456789");
+        if (!n) return false;
+        s += n;
+    }
+    if (!integer && (*s == 'e' || *s == 'E')) {
+        s++;
+        if (*s == '+' || *s == '-') s++;
+        size_t n = strspn(s, "0123456789");
+        if (!n) return false;
+        s += n;
+    }
+    *p = s;
+    return true;
+}
 
-static bool json_skip_array_depth(const char **p, int depth) {
-    if (depth >= JSON_MAX_NESTING) return false;
-    json_ws(p);
-    if (**p != '[') return false;
+static void json_skip_ws(const char **p, bool strict) {
+    if (strict) *p += strspn(*p, " \t\r\n");
+    else json_ws(p);
+}
+
+static bool json_skip_string(const char **p, bool strict) {
+    if (**p != '"') return false;
     (*p)++;
-    json_ws(p);
-    if (**p == ']') {
+    while (**p && **p != '"') {
+        if (strict && (unsigned char)**p < 0x20) return false;
+        if (**p == '\\') {
+            if ((*p)[1] == 'u') {
+                uint32_t cp;
+                if (!json_u16(p, &cp)) return false;
+                continue;
+            }
+            (*p)++;
+            if (!**p || !strchr("\"\\/bfnrt", **p)) return false;
+        }
+        (*p)++;
+    }
+    if (**p != '"') return false;
+    (*p)++;
+    return true;
+}
+
+static bool json_skip_value_depth(const char **p, int depth, bool strict) {
+    json_skip_ws(p, strict);
+    if (**p == '"') return json_skip_string(p, strict);
+    if (**p == '{' || **p == '[') {
+        if (depth >= JSON_MAX_NESTING) return false;
+        const bool object = **p == '{';
+        const char close = object ? '}' : ']';
+        (*p)++;
+        json_skip_ws(p, strict);
+        if (**p != close) {
+            for (;;) {
+                if (object) {
+                    if (!json_skip_string(p, strict)) return false;
+                    json_skip_ws(p, strict);
+                    if (**p != ':') return false;
+                    (*p)++;
+                }
+                if (!json_skip_value_depth(p, depth + 1, strict)) return false;
+                json_skip_ws(p, strict);
+                if (**p == close) break;
+                if (**p != ',') return false;
+                (*p)++;
+                json_skip_ws(p, strict);
+            }
+        }
         (*p)++;
         return true;
     }
-    for (;;) {
-        if (!json_skip_value_depth(p, depth + 1)) return false;
-        json_ws(p);
-        if (**p == ']') {
-            (*p)++;
-            return true;
-        }
-        if (**p != ',') return false;
-        (*p)++;
-    }
-}
-
-static bool json_skip_object_depth(const char **p, int depth) {
-    if (depth >= JSON_MAX_NESTING) return false;
-    json_ws(p);
-    if (**p != '{') return false;
-    (*p)++;
-    json_ws(p);
-    if (**p == '}') {
-        (*p)++;
-        return true;
-    }
-    for (;;) {
-        char *key = NULL;
-        if (!json_string(p, &key)) return false;
-        free(key);
-        json_ws(p);
-        if (**p != ':') return false;
-        (*p)++;
-        if (!json_skip_value_depth(p, depth + 1)) return false;
-        json_ws(p);
-        if (**p == '}') {
-            (*p)++;
-            return true;
-        }
-        if (**p != ',') return false;
-        (*p)++;
-    }
-}
-
-static bool json_skip_value_depth(const char **p, int depth) {
-    json_ws(p);
-    if (**p == '"') {
-        char *s = NULL;
-        bool ok = json_string(p, &s);
-        free(s);
-        return ok;
-    }
-    if (**p == '{') return json_skip_object_depth(p, depth);
-    if (**p == '[') return json_skip_array_depth(p, depth);
     if (json_lit(p, "true") || json_lit(p, "false") || json_lit(p, "null")) return true;
+    if (strict) return json_skip_number_literal(p, false);
     double v = 0.0;
     return json_number(p, &v);
 }
 
 static bool json_skip_value(const char **p) {
-    return json_skip_value_depth(p, 0);
+    return json_skip_value_depth(p, 0, false);
 }
 
 static bool json_raw_value(const char **p, char **out) {
@@ -6427,40 +6446,20 @@ static bool glm_arg_is_json(const tool_schema_order *order, const char *key, con
     int idx = json_args_find_unused(&schema, "type");
     const char *type = idx >= 0 && schema.v[idx].is_string ? schema.v[idx].value : "";
     const char *p = value;
-    json_ws(&p);
-    bool raw = (!strcmp(type, "array") && *p == '[') ||
+    json_skip_ws(&p, true);
+    bool raw;
+    if (!strcmp(type, "integer") || !strcmp(type, "number")) {
+        raw = json_skip_number_literal(&p, !strcmp(type, "integer"));
+    } else {
+        raw = ((!strcmp(type, "array") && *p == '[') ||
                (!strcmp(type, "object") && *p == '{') ||
                (!strcmp(type, "boolean") && (*p == 't' || *p == 'f')) ||
-               (!strcmp(type, "null") && *p == 'n');
-    if (!strcmp(type, "integer") || !strcmp(type, "number")) {
-        const char *digits = p + (*p == '-');
-        size_t n = strspn(digits, "0123456789");
-        raw = n && !(n > 1 && *digits == '0');
-        if (raw) {
-            const char *end = digits + n;
-            if (!strcmp(type, "number")) {
-                if (*end == '.') {
-                    end++;
-                    n = strspn(end, "0123456789");
-                    raw = n > 0;
-                    end += n;
-                }
-                if (*end == 'e' || *end == 'E') {
-                    end++;
-                    if (*end == '+' || *end == '-') end++;
-                    n = strspn(end, "0123456789");
-                    raw = raw && n > 0;
-                    end += n;
-                }
-            }
-            json_ws(&end);
-            raw = raw && !*end;
-        }
+               (!strcmp(type, "null") && *p == 'n')) &&
+              json_skip_value_depth(&p, 0, true);
     }
     json_args_free(&schema);
-    if (!raw || !json_skip_value(&p)) return false;
-    json_ws(&p);
-    return *p == '\0';
+    json_skip_ws(&p, true);
+    return raw && !*p;
 }
 
 static bool parse_glm_generated_message_ex(const char *text,
@@ -19646,7 +19645,8 @@ static void test_glm_typed_arguments(void) {
         "{\"name\":\"report\",\"parameters\":{\"type\":\"object\",\"properties\":{"
         "\"count\":{\"type\":\"integer\"},\"ok\":{\"type\":\"boolean\"},"
         "\"path\":{\"type\":\"string\"},\"ratio\":{\"type\":\"number\"},"
-        "\"rows\":{\"type\":\"array\"},\"opt\":{\"type\":[\"null\",\"string\"]}}}}");
+        "\"rows\":{\"type\":\"array\"},\"data\":{\"type\":\"object\"},"
+        "\"opt\":{\"type\":[\"null\",\"string\"]}}}}");
     const char *text = "<tool_call>report"
         "<arg_key>count</arg_key><arg_value>391</arg_value>"
         "<arg_key>ok</arg_key><arg_value>false</arg_value>"
@@ -19657,21 +19657,37 @@ static void test_glm_typed_arguments(void) {
         "<arg_key>other</arg_key><arg_value>true</arg_value></tool_call>"
         "<tool_call>report<arg_key>count</arg_key><arg_value>01</arg_value>"
         "<arg_key>ratio</arg_key><arg_value>NaN</arg_value>"
-        "<arg_key>rows</arg_key><arg_value>[] trailing</arg_value></tool_call>";
+        "<arg_key>rows</arg_key><arg_value>[] trailing</arg_value></tool_call>"
+        "<tool_call>report<arg_key>rows</arg_key><arg_value>[01]</arg_value>"
+        "<arg_key>data</arg_key><arg_value>{\"x\":NaN}</arg_value></tool_call>"
+        "<tool_call>report<arg_key>data</arg_key>"
+        "<arg_value>{\"nested\": [0, -0.25e+2, {\"id\": \"01\", \"ok\": true}]}</arg_value></tool_call>";
     char *content = NULL, *reasoning = NULL;
     tool_calls calls = {0};
     const char *finish = "stop";
     TEST_ASSERT(parse_generated_message_for_response_for_syntax(
         SERVER_MODEL_SYNTAX_GLM, text, true, true, false, &finish, NULL, 0,
         &content, &reasoning, &calls, NULL, &orders));
-    TEST_ASSERT(calls.len == 2);
-    if (calls.len == 2) {
+    TEST_ASSERT(calls.len == 4);
+    if (calls.len == 4) {
         TEST_ASSERT(!strcmp(calls.v[0].arguments,
             "{\"count\": 391, \"ok\": false, \"path\": \"391\", \"ratio\": -1.2e+2, "
             "\"rows\": [1,2], \"opt\": \"null\", \"other\": \"true\"}"));
         TEST_ASSERT(!strcmp(calls.v[1].arguments,
             "{\"count\": \"01\", \"ratio\": \"NaN\", \"rows\": \"[] trailing\"}"));
+        TEST_ASSERT(!strcmp(calls.v[2].arguments,
+            "{\"rows\": \"[01]\", \"data\": \"{\\\"x\\\":NaN}\"}"));
+        TEST_ASSERT(!strcmp(calls.v[3].arguments,
+            "{\"data\": {\"nested\":[0,-0.25e+2,{\"id\":\"01\",\"ok\":true}]}}"));
     }
+    const tool_schema_order *order = tool_schema_orders_find(&orders, "report");
+    const char *invalid[] = {
+        "[{\"x\":[-Infinity]}]", "[+3]", "[0xff]", "[1.]", "[.3]", "[2e-]",
+        "[\"line\nbreak\"]", "[{\"bad\tkey\":3}]", "[1,\v2]", "[\"\\x20\"]", "[1,]"
+    };
+    for (size_t i = 0; i < sizeof(invalid) / sizeof(*invalid); i++)
+        TEST_ASSERT(!glm_arg_is_json(order, "rows", invalid[i]));
+    TEST_ASSERT(glm_arg_is_json(order, "rows", "[\"\\u0041\", \"a\\nb\", null, -0, 1.2E-3]"));
     free(content);
     free(reasoning);
     tool_calls_free(&calls);
