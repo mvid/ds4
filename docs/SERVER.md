@@ -108,6 +108,22 @@ base64 image sources. Remote URLs and server-side file paths are rejected.
 Image blocks preserve their order in the request. The limit is 16 images and
 a 64 MiB HTTP body.
 
+## Chat branches in RAM
+
+For GLM 5.3 Flash, use `--kv-ram-space-mb 4096` to keep up to four recent
+text checkpoints within 4096 MiB. This option requires a single local session.
+It defaults to off. RAM checkpoints do not require a cache directory.
+
+When a client forks a chat to predict the next message, the server saves the
+parent before processing the prediction. On a live cache miss, it restores the
+longest matching prefix before trying disk.
+
+The server skips oversized checkpoints and evicts the least recently used
+ones first. Unloading the model clears the cache.
+
+The cache applies to text requests at `/v1/chat/completions`. It respects
+`--kv-cache-min-tokens` and holds prompt text as well as model state.
+
 ## Disk KV cache
 
 Disk caching saves useful prefixes across slot reuse and server restarts:
