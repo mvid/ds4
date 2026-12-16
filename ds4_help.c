@@ -375,7 +375,7 @@ static void print_server_thinking(FILE *fp, const help_colors *c) {
 
 static void print_kv_cache(FILE *fp, const help_colors *c) {
     title(fp, c, "KV Cache");
-    opt(fp, c, "--kv-ram-space-mb N", "Keep GLM 5.3 Flash chat branches in RAM up to N MiB. Single local session only. Default: 0 (off).");
+    opt(fp, c, "--kv-ram-space-mb N", "Keep GLM 5.3 Flash or DeepSeek V4.1 Flash chat branches in RAM up to N MiB. Single local session only. Default: 0 (off).");
     opt(fp, c, "--kv-disk-dir DIR", "Enable disk KV checkpoints in DIR.");
     opt(fp, c, "--kv-disk-space-mb N", "Disk budget. Default when enabled: 4096");
     opt(fp, c, "--kv-cache-min-tokens N", "Do not save/load checkpoints shorter than N. Default: 512");

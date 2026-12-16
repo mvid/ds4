@@ -536,10 +536,10 @@ cleanup:
     test_restore_env("DS4_QWEN4_SPEC_FORCE_ACCEPT", saved_force);
 }
 
-static void test_glm_ram_branch(void) {
+static void test_ram_branch(void) {
     ds4_engine *engine = test_get_engine(false);
-    if (!engine || !ds4_engine_is_glm53(engine)) {
-        puts("glm-ram-branch: GLM 5.3 Flash required, skipped");
+    if (!engine || (!ds4_engine_is_glm53(engine) && !ds4_engine_is_deepseek41(engine))) {
+        puts("ram-branch: GLM 5.3 Flash or DeepSeek V4.1 Flash required, skipped");
         return;
     }
     server s = {.engine = engine};
@@ -550,7 +550,7 @@ static void test_glm_ram_branch(void) {
     pthread_mutex_init(&s.inference_mu, NULL);
     pthread_mutex_init(&s.tool_mu, NULL);
 
-    ds4_tokens parent = {0}, effective = {0};
+    ds4_tokens parent = {0}, effective = {0}, other = {0};
     char err[160] = {0};
     ds4_encode_chat_prompt(engine, NULL, "Name a fruit.", DS4_THINK_NONE, &parent);
     TEST_ASSERT(ds4_session_sync(slot.session, &parent, err, sizeof(err)) == 0);
@@ -576,13 +576,27 @@ static void test_glm_ram_branch(void) {
     TEST_ASSERT(ds4_session_common_prefix(slot.session, &effective) == parent.len);
     TEST_ASSERT(ds4_session_sync(slot.session, &effective, err, sizeof(err)) == 0);
 
+    ds4_encode_chat_prompt(engine, NULL, "Name a city.", DS4_THINK_NONE, &other);
+    TEST_ASSERT(ds4_session_sync(slot.session, &other, err, sizeof(err)) == 0);
+    slot_refresh_live_text(&s, &slot);
+    s.ram.budget += ds4_session_payload_bytes(slot.session) + slot.live_text_len + 2;
+    TEST_ASSERT(ram_branch(&s, &slot, &child, 0, &effective) == parent.len);
+    TEST_ASSERT(s.ram.count == 2 && s.ram.bytes == s.ram.budget);
+    TEST_ASSERT(ds4_session_argmax(slot.session) == token);
+
     /* A torn restore must leave the next full sync free to rebuild. */
     if (s.ram.count) s.ram.entries[0].state.len--;
     TEST_ASSERT(ram_branch(&s, &slot, &child, 0, &effective) == 0);
-    TEST_ASSERT(!ds4_session_checkpoint_valid(slot.session) && !s.ram.count);
+    TEST_ASSERT(!ds4_session_checkpoint_valid(slot.session) && s.ram.count == 1);
     TEST_ASSERT(ds4_session_sync(slot.session, &parent, err, sizeof(err)) == 0);
     TEST_ASSERT(ds4_session_argmax(slot.session) == token);
+    char *other_text = render_tokens_text(engine, &other, NULL);
+    child.prompt_text = other_text;
+    TEST_ASSERT(ram_branch(&s, &slot, &child, 0, &effective) == other.len);
+    TEST_ASSERT(ds4_session_common_prefix(slot.session, &other) == other.len);
+    free(other_text);
 cleanup:
+    ds4_tokens_free(&other);
     while (s.ram.count) ram_drop(&s.ram, s.ram.count - 1);
     buf_free(&text);
     free(slot.live_text);
@@ -7416,7 +7430,7 @@ static const ds4_test_entry test_entries[] = {
     {"--qwen4-prefill-checkpoints", "qwen4-prefill-checkpoints", "Qwen chunk checkpoints restore matching logits and state", test_qwen_prefill_checkpoints},
     {"--qwen4-restore-reuse", "qwen4-restore-reuse", "Qwen restore discards old verifier state and rejects truncated payloads", test_qwen_restore_reused_session},
     {"--session-snapshot", "session-snapshot", "session snapshot and recurrent-state round trip", test_session_snapshot_roundtrip},
-    {"--glm-ram-branch", "glm-ram-branch", "GLM branch restore, image isolation and recovery from truncation", test_glm_ram_branch},
+    {"--ram-branch", "ram-branch", "Chat branch restore, image isolation and recovery from truncation", test_ram_branch},
     {"--session-rewind", "session-rewind", "Qwen3.8 rewind by snapshot restore and by replay", test_session_rewind_replay},
     {"--prompt-prefix-qwen", "prompt-prefix-qwen", "Qwen prefix import closes each turn once", test_prompt_prefix_qwen_turn_close},
     {"--session-rewind-resample", "session-rewind-resample", "exact-sampling tool-boundary resample rewind restores the block-start state", test_session_rewind_resample_boundary},
@@ -7477,6 +7491,7 @@ static void test_print_help(const char *prog) {
 
 static const ds4_test_entry *test_find_entry(const char *arg) {
 #ifndef DS4_NO_GPU
+    if (!strcmp(arg, "--glm-ram-branch")) arg = "--ram-branch";
     if (!strcmp(arg, "--metal-mpp-equivalence")) {
         arg = "--metal-tensor-equivalence";
     }

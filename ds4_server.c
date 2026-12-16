@@ -11870,7 +11870,7 @@ static bool ram_make_room(ram_cache *cache, uint64_t size) {
     return true;
 }
 
-static void ram_save(ram_cache *cache, server_slot *slot) {
+static void ram_save(ram_cache *cache, server_slot *slot, bool keep_first) {
     ds4_session *session = slot->session;
     if (!slot->live_text_len || slot->live_text_pos < cache->min_tokens ||
         slot->live_text_pos != ds4_session_pos(session) ||
@@ -11878,9 +11878,14 @@ static void ram_save(ram_cache *cache, server_slot *slot) {
         return;
 
     const uint64_t bytes = ds4_session_payload_bytes(session);
+    /* Keep the selected restore point ahead of any unrelated outgoing chat. */
+    const ram_checkpoint *first = &cache->entries[0];
+    const uint64_t reserved = keep_first ? first->state.cap + first->len + 1 : 0;
+    if (keep_first && byte_prefix_match(slot->live_text, slot->live_text_len,
+                                        first->text, first->len)) return;
     /* One terminator for the rendered prefix and one for fmemopen. */
-    if (!bytes || bytes > cache->budget ||
-        !ram_make_room(cache, bytes + slot->live_text_len + 2)) return;
+    const uint64_t size = bytes + slot->live_text_len + 2;
+    if (!bytes || size > cache->budget - reserved || !ram_make_room(cache, size)) return;
 
     char err[160] = {0};
     ram_checkpoint entry = {0};
@@ -11899,8 +11904,9 @@ static void ram_save(ram_cache *cache, server_slot *slot) {
     slot->live_text = NULL;
     slot->live_text_len = 0;
     slot->live_text_pos = 0;
-    memmove(cache->entries + 1, cache->entries, cache->count * sizeof(entry));
-    cache->entries[0] = entry;
+    const size_t at = keep_first ? 1 : 0;
+    memmove(cache->entries + at + 1, cache->entries + at, (cache->count - at) * sizeof(entry));
+    cache->entries[at] = entry;
     cache->count++;
     cache->bytes += entry.state.cap + entry.len + 1;
 }
@@ -11929,12 +11935,15 @@ static int ram_branch(server *s, server_slot *slot, const request *req,
     size_t i = cached ? cache->count : ram_match(cache, req->prompt_text);
     pthread_mutex_lock(&s->inference_mu);
     if (i == cache->count) {
-        ram_save(cache, slot);
+        ram_save(cache, slot, false);
         pthread_mutex_unlock(&s->inference_mu);
         return 0;
     }
 
     ram_checkpoint entry = cache->entries[i];
+    memmove(cache->entries + 1, cache->entries, i * sizeof(entry));
+    cache->entries[0] = entry;
+    ram_save(cache, slot, true);
     char err[160] = {0};
     ds4_session_invalidate(slot->session);
     int rc = ds4_session_load_snapshot(slot->session, &entry.state, err, sizeof(err));
@@ -11942,13 +11951,11 @@ static int ram_branch(server *s, server_slot *slot, const request *req,
     pthread_mutex_unlock(&s->inference_mu);
     request_live_state_clear(s, slot);
     if (rc) {
-        ram_drop(cache, i);
+        ram_drop(cache, 0);
         server_log(DS4_LOG_WARNING, "ds4-server: RAM checkpoint restore failed: %s", err);
         return 0;
     }
 
-    memmove(cache->entries + 1, cache->entries, i * sizeof(entry));
-    cache->entries[0] = entry;
     const ds4_tokens *live = ds4_session_tokens(slot->session);
     build_prompt_from_exact_prefix_and_text_suffix(s->engine, live,
                                                    req->prompt_text + entry.len,
@@ -16116,8 +16123,8 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    if (cfg.kv_ram_space_mb && !ds4_engine_is_glm53(engine)) {
-        server_log(DS4_LOG_DEFAULT, "ds4-server: --kv-ram-space-mb requires GLM 5.3 Flash");
+    if (cfg.kv_ram_space_mb && !ds4_engine_is_glm53(engine) && !ds4_engine_is_deepseek41(engine)) {
+        server_log(DS4_LOG_DEFAULT, "ds4-server: --kv-ram-space-mb requires GLM 5.3 Flash or DeepSeek V4.1 Flash");
         ds4_engine_close(engine);
         return 1;
     }
