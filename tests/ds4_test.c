@@ -812,6 +812,36 @@ static void test_session_snapshot_roundtrip(void) {
                 "ds4-test: GLM MTP context reuse single=%d double=%d\n",
                 reuse_single,
                 reuse_double);
+        if (ds4_engine_is_glm53(engine)) {
+            /* Compare a live MTP -> plain -> MTP transition with a clean draft window. */
+            for (int i = 0; i < 8; i++) {
+                const int next = ds4_session_argmax(restored);
+                TEST_ASSERT(ds4_session_eval(restored, next, err, sizeof(err)) == 0);
+            }
+            ds4_session_snapshot_free(&snapshot);
+            TEST_ASSERT(ds4_session_save_snapshot(restored, &snapshot, err, sizeof(err)) == 0);
+            if (!snapshot.ptr) goto cleanup;
+            for (int pass = 0; pass < 2; pass++) {
+                if (pass) {
+                    TEST_ASSERT(ds4_session_load_snapshot(restored, &snapshot, err, sizeof(err)) == 0);
+                }
+                for (int i = 0; i < GLM_MTP_SNAPSHOT_CYCLES; i++) {
+                    int tokens[2];
+                    int n = ds4_session_eval_speculative_argmax(
+                        restored, ds4_session_argmax(restored), 2, -1, tokens, 2, err, sizeof(err));
+                    TEST_ASSERT(n >= 1 && n <= 2);
+                    if (n < 1 || n > 2) goto cleanup;
+                    if (!i) TEST_ASSERT(n == 1);
+                    if (!pass) {
+                        reference_counts[i] = n;
+                        memcpy(reference_accepted + 2 * i, tokens, n * sizeof(int));
+                    } else {
+                        TEST_ASSERT(n == reference_counts[i]);
+                        TEST_ASSERT(!memcmp(reference_accepted + 2 * i, tokens, n * sizeof(int)));
+                    }
+                }
+            }
+        }
     }
 
 cleanup:

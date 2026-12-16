@@ -64778,13 +64778,18 @@ static bool ds4_session_is_qwen4(const ds4_session *s) {
 }
 
 #ifndef DS4_NO_GPU
-static void ds4_session_glm_reset_dense_cache(ds4_session *s) {
-    if (!s) return;
-    s->glm_dense_cache_len = 0;
+/* Draft attention needs a contiguous window. Plain tokens leave holes in it. */
+static void ds4_session_glm_reset_mtp(ds4_session *s) {
     s->glm_mtp_have = 0;
     s->glm_mtp_have2 = false;
     s->glm_mtp_rollback_valid = false;
     s->glm_mtp_min_pos = 0;
+}
+
+static void ds4_session_glm_reset_dense_cache(ds4_session *s) {
+    if (!s) return;
+    s->glm_dense_cache_len = 0;
+    ds4_session_glm_reset_mtp(s);
 }
 
 static bool ds4_session_glm_reset_kda_state(ds4_session *s) {
@@ -78218,6 +78223,8 @@ static int ds4_session_glm_spec_cycle_impl(
             const int next = glm_session_logits_argmax(s->logits);
             int nd = -1;
             s->glm_mtp_have = 0;
+            /* Rejection replay did not write a draft row at pos. */
+            s->glm_mtp_min_pos = pos + 1u;
             if (replacement != eos_token &&
                 glm_graph_mtp_step(g,
                                    &e->model,
@@ -80014,6 +80021,7 @@ static int ds4_session_sync_internal(ds4_session *s, const ds4_tokens *prompt, c
             start = s->checkpoint.len;
             resumed_checkpoint = true;
             s->mtp_draft_valid = false;
+            if (start < prompt->len) ds4_session_glm_reset_mtp(s);
         } else {
             s->checkpoint.len = 0;
             s->checkpoint_valid = false;
@@ -82030,10 +82038,7 @@ static int ds4_session_eval_internal(ds4_session *s, int token, bool probe_mtp,
                                  s->glm_graph.ctx_size);
             return 1;
         }
-        if (!s->glm_spec_inside) {
-            s->glm_mtp_rollback_valid = false;
-            s->glm_mtp_have = 0;
-        }
+        if (!s->glm_spec_inside) ds4_session_glm_reset_mtp(s);
         const uint32_t pos = (uint32_t)s->checkpoint.len;
         const bool updates_dense =
             glm_graph_decode_updates_dense_cache(&s->glm_graph, pos, s->logits);
@@ -90529,8 +90534,7 @@ void ds4_session_rewind(ds4_session *s, int pos) {
     s->mtp_draft_valid = false;
     ds4_session_dspark_capture_invalidate(s);
 #ifndef DS4_NO_GPU
-    s->glm_mtp_have = 0;
-    s->glm_mtp_rollback_valid = false;
+    ds4_session_glm_reset_mtp(s);
     ds4_session_glm_cap_dense_cache(s);
 #endif
 }
