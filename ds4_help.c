@@ -374,7 +374,8 @@ static void print_server_thinking(FILE *fp, const help_colors *c) {
 }
 
 static void print_kv_cache(FILE *fp, const help_colors *c) {
-    title(fp, c, "Disk KV Cache");
+    title(fp, c, "KV Cache");
+    opt(fp, c, "--kv-ram-space-mb N", "Keep GLM 5.3 Flash chat branches in RAM up to N MiB. Single local session only. Default: 0 (off).");
     opt(fp, c, "--kv-disk-dir DIR", "Enable disk KV checkpoints in DIR.");
     opt(fp, c, "--kv-disk-space-mb N", "Disk budget. Default when enabled: 4096");
     opt(fp, c, "--kv-cache-min-tokens N", "Do not save/load checkpoints shorter than N. Default: 512");
@@ -478,7 +479,7 @@ static void print_more_info(FILE *fp, const help_colors *c, ds4_help_tool tool) 
         more_line(fp, c, "Diagnostics:", "diagnostics");
     } else if (tool == DS4_HELP_SERVER) {
         more_line(fp, c, "HTTP API:", "api");
-        more_line(fp, c, "Disk KV cache:", "kv-cache");
+        more_line(fp, c, "KV cache:", "kv-cache");
         more_line(fp, c, "Thinking behavior:", "thinking");
     } else if (tool == DS4_HELP_AGENT) {
         more_line(fp, c, "Agent sessions:", "sessions");
