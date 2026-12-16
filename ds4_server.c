@@ -6415,11 +6415,60 @@ static void trim_const_span(const char **start, const char **end) {
     while (*end > *start && isspace((unsigned char)(*end)[-1])) (*end)--;
 }
 
+/* GLM's XML tags carry no type. Keep unknown and ambiguous fields as text. */
+static bool glm_arg_is_json(const tool_schema_order *order, const char *key, const char *value) {
+    if (!order) return false;
+    int i = 0;
+    while (i < order->len && strcmp(order->prop[i], key)) i++;
+    if (i == order->len) return false;
+
+    json_args schema = {0};
+    if (!json_args_parse(order->prop_schema[i], &schema)) return false;
+    int idx = json_args_find_unused(&schema, "type");
+    const char *type = idx >= 0 && schema.v[idx].is_string ? schema.v[idx].value : "";
+    const char *p = value;
+    json_ws(&p);
+    bool raw = (!strcmp(type, "array") && *p == '[') ||
+               (!strcmp(type, "object") && *p == '{') ||
+               (!strcmp(type, "boolean") && (*p == 't' || *p == 'f')) ||
+               (!strcmp(type, "null") && *p == 'n');
+    if (!strcmp(type, "integer") || !strcmp(type, "number")) {
+        const char *digits = p + (*p == '-');
+        size_t n = strspn(digits, "0123456789");
+        raw = n && !(n > 1 && *digits == '0');
+        if (raw) {
+            const char *end = digits + n;
+            if (!strcmp(type, "number")) {
+                if (*end == '.') {
+                    end++;
+                    n = strspn(end, "0123456789");
+                    raw = n > 0;
+                    end += n;
+                }
+                if (*end == 'e' || *end == 'E') {
+                    end++;
+                    if (*end == '+' || *end == '-') end++;
+                    n = strspn(end, "0123456789");
+                    raw = raw && n > 0;
+                    end += n;
+                }
+            }
+            json_ws(&end);
+            raw = raw && !*end;
+        }
+    }
+    json_args_free(&schema);
+    if (!raw || !json_skip_value(&p)) return false;
+    json_ws(&p);
+    return *p == '\0';
+}
+
 static bool parse_glm_generated_message_ex(const char *text,
                                            bool require_thinking_closed,
                                            char **content_out,
                                            char **reasoning_out,
-                                           tool_calls *calls) {
+                                           tool_calls *calls,
+                                           const tool_schema_orders *orders) {
     static const char tool_start[] = "<tool_call>";
     static const char tool_end[] = "</tool_call>";
     static const char arg_key_start[] = "<arg_key>";
@@ -6474,6 +6523,7 @@ static bool parse_glm_generated_message_ex(const char *text,
         trim_const_span(&name_start, &name_end);
         if (name_end <= name_start) return false;
         char *name = xstrndup(name_start, (size_t)(name_end - name_start));
+        const tool_schema_order *order = tool_schema_orders_find(orders, name);
         p = name_end;
 
         buf args = {0};
@@ -6519,12 +6569,10 @@ static bool parse_glm_generated_message_ex(const char *text,
                 buf_free(&args);
                 return false;
             }
-            char *raw_value = xstrndup(p, (size_t)(value_end - p));
-            char *value = xstrdup(raw_value);
+            char *value = xstrndup(p, (size_t)(value_end - p));
             ds4_tool_text_unescape(value, arg_value_end);
-            tool_call_json_args_add(&args, key, value, "true");
+            tool_call_json_args_add(&args, key, value, glm_arg_is_json(order, key, value) ? "false" : "true");
             free(key);
-            free(raw_value);
             free(value);
             p = value_end + strlen(arg_value_end);
         }
@@ -6760,24 +6808,30 @@ static bool parse_qwen_generated_message_ex(const char *text,
     return true;
 }
 
+static bool parse_generated_with_schema(server_model_syntax syntax,
+                                        const char *text, bool require_thinking_closed,
+                                        char **content_out, char **reasoning_out,
+                                        tool_calls *calls, const tool_schema_orders *orders) {
+    if (syntax == SERVER_MODEL_SYNTAX_GLM) {
+        return parse_glm_generated_message_ex(text, require_thinking_closed,
+                                              content_out, reasoning_out, calls, orders);
+    }
+    if (syntax == SERVER_MODEL_SYNTAX_QWEN) {
+        return parse_qwen_generated_message_ex(text, require_thinking_closed,
+                                               content_out, reasoning_out, calls, orders);
+    }
+    return parse_deepseek_generated_message_ex(text, require_thinking_closed,
+                                               content_out, reasoning_out, calls);
+}
+
 static bool parse_generated_message_ex_for_syntax(server_model_syntax syntax,
                                                   const char *text,
                                                   bool require_thinking_closed,
                                                   char **content_out,
                                                   char **reasoning_out,
                                                   tool_calls *calls) {
-    if (syntax == SERVER_MODEL_SYNTAX_GLM) {
-        return parse_glm_generated_message_ex(text, require_thinking_closed,
-                                              content_out, reasoning_out,
-                                              calls);
-    }
-    if (syntax == SERVER_MODEL_SYNTAX_QWEN) {
-        return parse_qwen_generated_message_ex(text, require_thinking_closed,
-                                               content_out, reasoning_out, calls, NULL);
-    }
-    return parse_deepseek_generated_message_ex(text, require_thinking_closed,
-                                               content_out, reasoning_out,
-                                               calls);
+    return parse_generated_with_schema(syntax, text, require_thinking_closed,
+                                       content_out, reasoning_out, calls, NULL);
 }
 
 static DS4_SERVER_MAYBE_UNUSED bool parse_generated_message_ex(
@@ -6888,15 +6942,8 @@ static bool parse_generated_message_for_response_for_syntax(server_model_syntax 
                                                             const tool_schema_orders *orders) {
     if (recovered_out) *recovered_out = false;
 
-    bool parsed_ok = syntax == SERVER_MODEL_SYNTAX_QWEN ?
-        parse_qwen_generated_message_ex(text, require_thinking_closed,
-                                         content_out, reasoning_out, calls, orders) :
-        parse_generated_message_ex_for_syntax(syntax,
-                                                           text ? text : "",
-                                                           require_thinking_closed,
-                                                           content_out,
-                                                           reasoning_out,
-                                                           calls);
+    bool parsed_ok = parse_generated_with_schema(syntax, text ? text : "", require_thinking_closed,
+                                                  content_out, reasoning_out, calls, orders);
     if (parsed_ok) return true;
 
     free(*content_out);
@@ -19593,6 +19640,44 @@ static void test_parse_glm_tool_call_message(void) {
     tool_calls_free(&calls);
 }
 
+static void test_glm_typed_arguments(void) {
+    tool_schema_orders orders = {0};
+    tool_schema_orders_add_json(&orders,
+        "{\"name\":\"report\",\"parameters\":{\"type\":\"object\",\"properties\":{"
+        "\"count\":{\"type\":\"integer\"},\"ok\":{\"type\":\"boolean\"},"
+        "\"path\":{\"type\":\"string\"},\"ratio\":{\"type\":\"number\"},"
+        "\"rows\":{\"type\":\"array\"},\"opt\":{\"type\":[\"null\",\"string\"]}}}}");
+    const char *text = "<tool_call>report"
+        "<arg_key>count</arg_key><arg_value>391</arg_value>"
+        "<arg_key>ok</arg_key><arg_value>false</arg_value>"
+        "<arg_key>path</arg_key><arg_value>391</arg_value>"
+        "<arg_key>ratio</arg_key><arg_value>-1.2e+2</arg_value>"
+        "<arg_key>rows</arg_key><arg_value>[1, 2]</arg_value>"
+        "<arg_key>opt</arg_key><arg_value>null</arg_value>"
+        "<arg_key>other</arg_key><arg_value>true</arg_value></tool_call>"
+        "<tool_call>report<arg_key>count</arg_key><arg_value>01</arg_value>"
+        "<arg_key>ratio</arg_key><arg_value>NaN</arg_value>"
+        "<arg_key>rows</arg_key><arg_value>[] trailing</arg_value></tool_call>";
+    char *content = NULL, *reasoning = NULL;
+    tool_calls calls = {0};
+    const char *finish = "stop";
+    TEST_ASSERT(parse_generated_message_for_response_for_syntax(
+        SERVER_MODEL_SYNTAX_GLM, text, true, true, false, &finish, NULL, 0,
+        &content, &reasoning, &calls, NULL, &orders));
+    TEST_ASSERT(calls.len == 2);
+    if (calls.len == 2) {
+        TEST_ASSERT(!strcmp(calls.v[0].arguments,
+            "{\"count\": 391, \"ok\": false, \"path\": \"391\", \"ratio\": -1.2e+2, "
+            "\"rows\": [1,2], \"opt\": \"null\", \"other\": \"true\"}"));
+        TEST_ASSERT(!strcmp(calls.v[1].arguments,
+            "{\"count\": \"01\", \"ratio\": \"NaN\", \"rows\": \"[] trailing\"}"));
+    }
+    free(content);
+    free(reasoning);
+    tool_calls_free(&calls);
+    tool_schema_orders_free(&orders);
+}
+
 static void test_dsml_parser_recovers_loose_nested_parameters(void) {
     const char *generated =
         "review done\n\n"
@@ -23337,6 +23422,7 @@ static void ds4_server_unit_tests_run(void) {
     test_streaming_holds_partial_utf8();
     test_parse_short_dsml_and_canonical_suffix();
     test_parse_glm_tool_call_message();
+    test_glm_typed_arguments();
     test_dsml_parser_recovers_loose_nested_parameters();
     test_dsml_repair_produces_parseable_calls();
     test_tool_parse_failure_returns_recoverable_finish();
