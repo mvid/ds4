@@ -815,6 +815,7 @@ typedef struct {
     bool stream;
     bool stream_include_usage;
     bool ignore_eos;
+    bool mtp;
     int cache_read_tokens;
     int cache_write_tokens;
     ds4_think_mode think_mode;
@@ -979,6 +980,7 @@ static void request_init(request *r, req_kind kind, int max_tokens) {
     r->model_syntax = SERVER_MODEL_SYNTAX_DEEPSEEK;
     r->model = xstrdup("deepseek-v4-flash");
     r->max_tokens = max_tokens;
+    r->mtp = true;
     r->sampling.top_k = 0;
     r->sampling.temperature = DS4_DEFAULT_TEMPERATURE;
     r->sampling.top_p = DS4_DEFAULT_TOP_P;
@@ -4252,9 +4254,11 @@ static void anthropic_prepare_live_continuation(server *s, request *r,
 }
 
 /* Each API accepts the same sampling controls and ignores unknown fields. */
-static bool request_parse_sampling_or_skip(const char **p, const char *key,
-                                           ds4_sampling_options *o) {
-    if (!strcmp(key, "temperature")) {
+static bool request_parse_sampling_or_skip(const char **p, const char *key, request *r) {
+    ds4_sampling_options *o = &r->sampling;
+    if (!strcmp(key, "ds4_mtp")) {
+        return json_bool(p, &r->mtp);
+    } else if (!strcmp(key, "temperature")) {
         double v = 0.0;
         if (!json_number(p, &v)) return false;
         o->temperature = (float)v;
@@ -4401,7 +4405,7 @@ static bool parse_chat_request(ds4_engine *e, server *s, const char *body, int d
                 free(key);
                 goto bad;
             }
-        } else if (!request_parse_sampling_or_skip(&p, key, &r->sampling)) {
+        } else if (!request_parse_sampling_or_skip(&p, key, r)) {
             free(key);
             goto bad;
         }
@@ -4586,7 +4590,7 @@ static bool parse_anthropic_request(ds4_engine *e, server *s, const char *body, 
                 free(key);
                 goto bad;
             }
-        } else if (!request_parse_sampling_or_skip(&p, key, &r->sampling)) {
+        } else if (!request_parse_sampling_or_skip(&p, key, r)) {
             free(key);
             goto bad;
         }
@@ -5584,7 +5588,7 @@ static bool parse_responses_request(ds4_engine *e, server *s, const char *body, 
                 request_free(r);
                 return false;
             }
-        } else if (!request_parse_sampling_or_skip(&p, key, &r->sampling)) {
+        } else if (!request_parse_sampling_or_skip(&p, key, r)) {
             free(key);
             goto bad;
         }
@@ -5790,7 +5794,7 @@ static bool parse_completion_request(ds4_engine *e, const char *body, int def_to
                 free(key);
                 goto bad;
             }
-        } else if (!request_parse_sampling_or_skip(&p, key, &r->sampling)) {
+        } else if (!request_parse_sampling_or_skip(&p, key, r)) {
             free(key);
             goto bad;
         }
@@ -14159,6 +14163,7 @@ decode_again:
     dsml_tracker.model_syntax = j->req.model_syntax;
 
     const bool sample_tool_syntax = ds4_engine_is_qwen4_35b(s->engine);
+    const bool allow_mtp = j->req.mtp && getenv("DS4_MTP_SPEC_DISABLE") == NULL;
     ds4_session_begin_sampling(slot->session, j->req.sampling.presence_penalty);
     server_generation_enter(s);
     while (!g_stop_requested && !job_cancelled(j) && completion < max_tokens &&
@@ -14202,10 +14207,7 @@ decode_again:
         int toks[17];
         int ntok = 0;
         const int block_start = ds4_session_pos(slot->session);
-        if (!s->batched_mode &&
-            ds4_engine_mtp_draft_tokens(s->engine) > 1 &&
-            getenv("DS4_MTP_SPEC_DISABLE") == NULL)
-        {
+        if (allow_mtp && !s->batched_mode && ds4_engine_mtp_draft_tokens(s->engine) > 1) {
             if (j->req.ignore_eos) {
                 ntok = ds4_session_eval_speculative_argmax_ignoring_eos(
                     slot->session, token, max_tokens - completion,
@@ -14223,10 +14225,9 @@ decode_again:
                 finish = "error";
                 break;
             }
-        } else if (s->batched_mode && s->qwen4_batch_mtp &&
+        } else if (allow_mtp && s->batched_mode && s->qwen4_batch_mtp &&
                    max_tokens - completion >= 2 && !j->req.ignore_eos &&
-                   (!ds4_engine_mtp_exact_sampling(s->engine) || temperature == 0.0f) &&
-                   getenv("DS4_MTP_SPEC_DISABLE") == NULL) {
+                   (!ds4_engine_mtp_exact_sampling(s->engine) || temperature == 0.0f)) {
             if (server_eval_tokens(s, slot, token, true, toks, &ntok, err, sizeof(err)) != 0) {
                 finish = "error";
                 break;
@@ -18409,6 +18410,22 @@ static void test_request_defaults_use_min_p_filtering(void) {
     TEST_ASSERT(r.sampling.min_p == DS4_DEFAULT_MIN_P);
     TEST_ASSERT(!r.ignore_eos);
     request_free(&r);
+}
+
+static void test_request_mtp_switch(void) {
+    request code, prose;
+    request_init(&code, REQ_CHAT, 128);
+    request_init(&prose, REQ_CHAT, 128);
+    const char *off = "false";
+    TEST_ASSERT(request_parse_sampling_or_skip(&off, "ds4_mtp", &prose));
+    TEST_ASSERT(!prose.mtp && code.mtp);
+    const char *on = "true";
+    TEST_ASSERT(request_parse_sampling_or_skip(&on, "ds4_mtp", &code));
+    TEST_ASSERT(code.mtp && !prose.mtp);
+    const char *bad = "\"false\"";
+    TEST_ASSERT(!request_parse_sampling_or_skip(&bad, "ds4_mtp", &code));
+    request_free(&code);
+    request_free(&prose);
 }
 
 static void test_chat_ignore_eos_contract(void) {
@@ -23271,6 +23288,7 @@ static void ds4_server_unit_tests_run(void) {
     test_slot_routing_staleness_tiers();
     test_dispatch_routes_alien_request_to_empty_slot();
     test_request_defaults_use_min_p_filtering();
+    test_request_mtp_switch();
     test_chat_ignore_eos_contract();
     test_reasoning_effort_mapping();
     test_model_alias_thinking_controls();

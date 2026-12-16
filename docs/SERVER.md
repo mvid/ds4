@@ -50,6 +50,10 @@ pass. Chat Completions and Anthropic streams hold back answer text until the
 server can separate that pass. For incremental text without reasoning, send
 `"reasoning_effort":"none"` to `/v1/chat/completions`.
 
+To skip speculative decoding for one request, send `"ds4_mtp": false`.
+The server keeps the weights and main KV cache resident. Omitting the field
+or sending `true` uses the server's configured decoding mode.
+
 The default sampling settings are temperature 1, top-p 1, and min-p 0.05.
 For DeepSeek, thinking is on by default. `reasoning_effort=max` selects Think
 Max only with sufficient context; otherwise it falls back to normal thinking.
