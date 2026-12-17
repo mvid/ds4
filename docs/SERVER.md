@@ -45,6 +45,15 @@ returned separately from visible text in each API's native form. Standard
 sampling and output-budget fields are supported; explicit request parameters
 take precedence over defaults.
 
+With tools and thinking enabled, GLM and DeepSeek can emit a second reasoning
+pass. Chat Completions and Anthropic streams hold back answer text until the
+server can separate that pass. For incremental text without reasoning, send
+`"reasoning_effort":"none"` to `/v1/chat/completions`.
+
+To skip speculative decoding for one request, send `"ds4_mtp": false`.
+The server keeps the weights and main KV cache resident. Omitting the field
+or sending `true` uses the server's configured decoding mode.
+
 The default sampling settings are temperature 1, top-p 1, and min-p 0.05.
 For DeepSeek, thinking is on by default. `reasoning_effort=max` selects Think
 Max only with sufficient context; otherwise it falls back to normal thinking.
@@ -107,6 +116,25 @@ OpenAI chat and Responses accept inline PNG/JPEG data URIs. Anthropic accepts
 base64 image sources. Remote URLs and server-side file paths are rejected.
 Image blocks preserve their order in the request. The limit is 16 images and
 a 64 MiB HTTP body.
+
+## Chat branches in RAM
+
+GLM 5.3 Flash and DeepSeek V4.1 Flash support `--kv-ram-space-mb 4096`
+to keep up to four recent text checkpoints within 4096 MiB.
+This option requires a single local session.
+It defaults to off. RAM checkpoints do not require a cache directory.
+
+When a client forks a chat to predict the next message, the server saves the
+parent before processing the prediction. On a live cache miss, it restores the
+longest matching prefix before trying disk.
+When switching between unrelated chats, the server also saves the outgoing
+chat if both checkpoints fit.
+
+The server skips oversized checkpoints and evicts the least recently used
+ones first. Unloading the model clears the cache.
+
+The cache applies to text requests at `/v1/chat/completions`. It respects
+`--kv-cache-min-tokens` and holds prompt text as well as model state.
 
 ## Disk KV cache
 

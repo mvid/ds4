@@ -815,6 +815,7 @@ typedef struct {
     bool stream;
     bool stream_include_usage;
     bool ignore_eos;
+    bool mtp;
     int cache_read_tokens;
     int cache_write_tokens;
     ds4_think_mode think_mode;
@@ -979,6 +980,7 @@ static void request_init(request *r, req_kind kind, int max_tokens) {
     r->model_syntax = SERVER_MODEL_SYNTAX_DEEPSEEK;
     r->model = xstrdup("deepseek-v4-flash");
     r->max_tokens = max_tokens;
+    r->mtp = true;
     r->sampling.top_k = 0;
     r->sampling.temperature = DS4_DEFAULT_TEMPERATURE;
     r->sampling.top_p = DS4_DEFAULT_TOP_P;
@@ -4252,9 +4254,11 @@ static void anthropic_prepare_live_continuation(server *s, request *r,
 }
 
 /* Each API accepts the same sampling controls and ignores unknown fields. */
-static bool request_parse_sampling_or_skip(const char **p, const char *key,
-                                           ds4_sampling_options *o) {
-    if (!strcmp(key, "temperature")) {
+static bool request_parse_sampling_or_skip(const char **p, const char *key, request *r) {
+    ds4_sampling_options *o = &r->sampling;
+    if (!strcmp(key, "ds4_mtp")) {
+        return json_bool(p, &r->mtp);
+    } else if (!strcmp(key, "temperature")) {
         double v = 0.0;
         if (!json_number(p, &v)) return false;
         o->temperature = (float)v;
@@ -4401,7 +4405,7 @@ static bool parse_chat_request(ds4_engine *e, server *s, const char *body, int d
                 free(key);
                 goto bad;
             }
-        } else if (!request_parse_sampling_or_skip(&p, key, &r->sampling)) {
+        } else if (!request_parse_sampling_or_skip(&p, key, r)) {
             free(key);
             goto bad;
         }
@@ -4586,7 +4590,7 @@ static bool parse_anthropic_request(ds4_engine *e, server *s, const char *body, 
                 free(key);
                 goto bad;
             }
-        } else if (!request_parse_sampling_or_skip(&p, key, &r->sampling)) {
+        } else if (!request_parse_sampling_or_skip(&p, key, r)) {
             free(key);
             goto bad;
         }
@@ -5584,7 +5588,7 @@ static bool parse_responses_request(ds4_engine *e, server *s, const char *body, 
                 request_free(r);
                 return false;
             }
-        } else if (!request_parse_sampling_or_skip(&p, key, &r->sampling)) {
+        } else if (!request_parse_sampling_or_skip(&p, key, r)) {
             free(key);
             goto bad;
         }
@@ -5790,7 +5794,7 @@ static bool parse_completion_request(ds4_engine *e, const char *body, int def_to
                 free(key);
                 goto bad;
             }
-        } else if (!request_parse_sampling_or_skip(&p, key, &r->sampling)) {
+        } else if (!request_parse_sampling_or_skip(&p, key, r)) {
             free(key);
             goto bad;
         }
@@ -10096,6 +10100,19 @@ typedef struct {
     bool token_text_disk_key;
 } visible_live_state;
 
+typedef struct {
+    ds4_session_snapshot state;
+    char *text;
+    size_t len;
+} ram_checkpoint;
+
+typedef struct {
+    ram_checkpoint entries[4]; /* Most recently used first. */
+    size_t count;
+    uint64_t budget, bytes;
+    int min_tokens;
+} ram_cache;
+
 struct server_slot {
     server *srv;
     int id;
@@ -10239,6 +10256,7 @@ struct server {
     pthread_t decode_thread;
     int default_tokens;
     kv_disk_cache kv;
+    ram_cache ram;
     tool_memory tool_mem;
     server_image_cache image_cache; /* Protected by inference_mu. */
     bool disable_exact_dsml_tool_replay;
@@ -11836,6 +11854,118 @@ static bool live_continuation_unavailable(const request *req, bool materialized)
     if (req->api == API_ANTHROPIC) return req->anthropic_requires_live_tool_state;
     if (req->api == API_RESPONSES) return req->responses_requires_live_tool_state;
     return false;
+}
+
+static void ram_drop(ram_cache *cache, size_t i) {
+    ram_checkpoint *entry = &cache->entries[i];
+    cache->bytes -= entry->state.cap + entry->len + 1;
+    ds4_session_snapshot_free(&entry->state);
+    free(entry->text);
+    cache->count--;
+    memmove(entry, entry + 1, (cache->count - i) * sizeof(*entry));
+    cache->entries[cache->count] = (ram_checkpoint){0};
+}
+
+static bool ram_make_room(ram_cache *cache, uint64_t size) {
+    if (size > cache->budget) return false;
+    while (cache->count == sizeof(cache->entries) / sizeof(cache->entries[0]) ||
+           cache->bytes > cache->budget - size)
+        ram_drop(cache, cache->count - 1);
+    return true;
+}
+
+static void ram_save(ram_cache *cache, server_slot *slot, bool keep_first) {
+    ds4_session *session = slot->session;
+    if (!slot->live_text_len || slot->live_text_pos < cache->min_tokens ||
+        slot->live_text_pos != ds4_session_pos(session) ||
+        !ds4_session_checkpoint_valid(session) || ds4_session_has_vision_state(session))
+        return;
+
+    const uint64_t bytes = ds4_session_payload_bytes(session);
+    /* Keep the selected restore point ahead of any unrelated outgoing chat. */
+    const ram_checkpoint *first = &cache->entries[0];
+    const uint64_t reserved = keep_first ? first->state.cap + first->len + 1 : 0;
+    if (keep_first && byte_prefix_match(slot->live_text, slot->live_text_len,
+                                        first->text, first->len)) return;
+    /* One terminator for the rendered prefix and one for fmemopen. */
+    const uint64_t size = bytes + slot->live_text_len + 2;
+    if (!bytes || size > cache->budget - reserved || !ram_make_room(cache, size)) return;
+
+    char err[160] = {0};
+    ram_checkpoint entry = {0};
+    if (ds4_session_save_snapshot(session, &entry.state, err, sizeof(err))) {
+        ds4_session_snapshot_free(&entry.state);
+        server_log(DS4_LOG_WARNING, "ds4-server: RAM checkpoint save failed: %s", err);
+        return;
+    }
+    /* Charge only the prefix, not the renderer's spare buffer capacity. */
+    entry.len = slot->live_text_len;
+    entry.text = realloc(slot->live_text, entry.len + 1);
+    if (!entry.text) {
+        ds4_session_snapshot_free(&entry.state);
+        return;
+    }
+    slot->live_text = NULL;
+    slot->live_text_len = 0;
+    slot->live_text_pos = 0;
+    const size_t at = keep_first ? 1 : 0;
+    memmove(cache->entries + at + 1, cache->entries + at, (cache->count - at) * sizeof(entry));
+    cache->entries[at] = entry;
+    cache->count++;
+    cache->bytes += entry.state.cap + entry.len + 1;
+}
+
+static size_t ram_match(const ram_cache *cache, const char *prompt) {
+    const size_t len = strlen(prompt);
+    size_t best = cache->count, longest = 0;
+    for (size_t i = 0; i < cache->count; i++) {
+        const ram_checkpoint *entry = &cache->entries[i];
+        if (entry->len > longest && byte_prefix_match(prompt, len, entry->text, entry->len)) {
+            best = i;
+            longest = entry->len;
+        }
+    }
+    return best;
+}
+
+/* Only the single slot worker uses this cache. Save the parent before an
+ * extension, not after decoding a prediction that belongs to a sibling. */
+static int ram_branch(server *s, server_slot *slot, const request *req,
+                      int cached, ds4_tokens *effective_prompt) {
+    ram_cache *cache = &s->ram;
+    if (!cache->budget || req->image_count || !req->prompt_text ||
+        req->api != API_OPENAI || req->kind != REQ_CHAT) return 0;
+
+    size_t i = cached ? cache->count : ram_match(cache, req->prompt_text);
+    pthread_mutex_lock(&s->inference_mu);
+    if (i == cache->count) {
+        ram_save(cache, slot, false);
+        pthread_mutex_unlock(&s->inference_mu);
+        return 0;
+    }
+
+    ram_checkpoint entry = cache->entries[i];
+    memmove(cache->entries + 1, cache->entries, i * sizeof(entry));
+    cache->entries[0] = entry;
+    ram_save(cache, slot, true);
+    char err[160] = {0};
+    ds4_session_invalidate(slot->session);
+    int rc = ds4_session_load_snapshot(slot->session, &entry.state, err, sizeof(err));
+    if (rc) ds4_session_invalidate(slot->session);
+    pthread_mutex_unlock(&s->inference_mu);
+    request_live_state_clear(s, slot);
+    if (rc) {
+        ram_drop(cache, 0);
+        server_log(DS4_LOG_WARNING, "ds4-server: RAM checkpoint restore failed: %s", err);
+        return 0;
+    }
+
+    const ds4_tokens *live = ds4_session_tokens(slot->session);
+    build_prompt_from_exact_prefix_and_text_suffix(s->engine, live,
+                                                   req->prompt_text + entry.len,
+                                                   effective_prompt);
+    server_log(DS4_LOG_KVCACHE, "ds4-server: RAM checkpoint hit tokens=%d", live->len);
+    return live->len;
 }
 
 /* Refresh the cached rendered text of the slot's checkpoint.  Called by the
@@ -13680,14 +13810,6 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
     int disk_cached = 0;
     char *disk_cache_path = NULL;
     uint8_t disk_cache_ext_flags = 0;
-    if (cached == 0 && old_pos > 0) {
-        server_log(DS4_LOG_WARNING,
-                   "ds4-server: live kv cache miss%s live=%d prompt=%d common=%d vision=%s reason=%s",
-                   responses_protocol ? " RESPPROTO" : "",
-                   old_pos, j->req.prompt.len, common,
-                   live_vision_match ? "match" : "mismatch",
-                   trace_cache_miss_reason(&cache_diag));
-    }
     if (multimodal && cached > 0) {
         server_log(DS4_LOG_KVCACHE,
                    "ds4-server: multimodal live kv hit images=%zu cached=%d prompt=%d identity=fingerprint-match",
@@ -13700,6 +13822,19 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
          * current checkpoint first, otherwise a cache hit for an older prefix
          * would silently discard the newer conversation state. */
         kv_cache_store_current(s, slot, "evict");
+    }
+    const int ram_cached = ram_branch(s, slot, &j->req, cached, &effective_prompt);
+    if (ram_cached > 0) {
+        cached = ram_cached;
+        cache_source = "ram-text";
+        prompt_for_sync = &effective_prompt;
+    } else if (cached == 0 && old_pos > 0) {
+        server_log(DS4_LOG_WARNING,
+                   "ds4-server: live kv cache miss%s live=%d prompt=%d common=%d vision=%s reason=%s",
+                   responses_protocol ? " RESPPROTO" : "",
+                   old_pos, j->req.prompt.len, common,
+                   live_vision_match ? "match" : "mismatch",
+                   trace_cache_miss_reason(&cache_diag));
     }
     if (!multimodal && cached == 0) {
         disk_cached = kv_cache_try_load(s, slot, &j->req, &effective_prompt,
@@ -14028,6 +14163,7 @@ decode_again:
     dsml_tracker.model_syntax = j->req.model_syntax;
 
     const bool sample_tool_syntax = ds4_engine_is_qwen4_35b(s->engine);
+    const bool allow_mtp = j->req.mtp && getenv("DS4_MTP_SPEC_DISABLE") == NULL;
     ds4_session_begin_sampling(slot->session, j->req.sampling.presence_penalty);
     server_generation_enter(s);
     while (!g_stop_requested && !job_cancelled(j) && completion < max_tokens &&
@@ -14071,10 +14207,7 @@ decode_again:
         int toks[17];
         int ntok = 0;
         const int block_start = ds4_session_pos(slot->session);
-        if (!s->batched_mode &&
-            ds4_engine_mtp_draft_tokens(s->engine) > 1 &&
-            getenv("DS4_MTP_SPEC_DISABLE") == NULL)
-        {
+        if (allow_mtp && !s->batched_mode && ds4_engine_mtp_draft_tokens(s->engine) > 1) {
             if (j->req.ignore_eos) {
                 ntok = ds4_session_eval_speculative_argmax_ignoring_eos(
                     slot->session, token, max_tokens - completion,
@@ -14092,10 +14225,9 @@ decode_again:
                 finish = "error";
                 break;
             }
-        } else if (s->batched_mode && s->qwen4_batch_mtp &&
+        } else if (allow_mtp && s->batched_mode && s->qwen4_batch_mtp &&
                    max_tokens - completion >= 2 && !j->req.ignore_eos &&
-                   (!ds4_engine_mtp_exact_sampling(s->engine) || temperature == 0.0f) &&
-                   getenv("DS4_MTP_SPEC_DISABLE") == NULL) {
+                   (!ds4_engine_mtp_exact_sampling(s->engine) || temperature == 0.0f)) {
             if (server_eval_tokens(s, slot, token, true, toks, &ntok, err, sizeof(err)) != 0) {
                 finish = "error";
                 break;
@@ -15516,6 +15648,7 @@ typedef struct {
     const char *trace_path;
     const char *kv_disk_dir;
     uint64_t kv_disk_space_mb;
+    uint64_t kv_ram_space_mb;
     kv_cache_options kv_cache;
     bool kv_cache_reject_different_quant;
     bool disable_exact_dsml_tool_replay;
@@ -15600,6 +15733,7 @@ static void server_close_resources(server *s) {
         s->trace = NULL;
     }
     kv_cache_close(&s->kv);
+    while (s->ram.count) ram_drop(&s->ram, s->ram.count - 1);
     tool_memory_free(&s->tool_mem);
     server_image_cache_clear(&s->image_cache);
     for (int i = 0; i < s->slot_count; i++) {
@@ -15769,6 +15903,8 @@ static server_config parse_options(int argc, char **argv) {
                 parse_int_arg(need_arg(&i, argc, argv, arg), arg);
         } else if (!strcmp(arg, "--kv-disk-dir")) {
             c.kv_disk_dir = need_arg(&i, argc, argv, arg);
+        } else if (!strcmp(arg, "--kv-ram-space-mb")) {
+            c.kv_ram_space_mb = (uint64_t)parse_nonneg_int_arg(need_arg(&i, argc, argv, arg), arg);
         } else if (!strcmp(arg, "--kv-disk-space-mb")) {
             c.kv_disk_space_mb = (uint64_t)parse_int_arg(need_arg(&i, argc, argv, arg), arg);
         } else if (!strcmp(arg, "--kv-cache-min-tokens")) {
@@ -15906,6 +16042,11 @@ static server_config parse_options(int argc, char **argv) {
         server_log(DS4_LOG_DEFAULT, "ds4-server: %s", tp_err);
         exit(2);
     }
+    if (c.kv_ram_space_mb && (c.batched_sessions || c.engine.tp.role != DS4_TP_NONE ||
+                              c.engine.distributed.role != DS4_DISTRIBUTED_NONE)) {
+        server_log(DS4_LOG_DEFAULT, "ds4-server: --kv-ram-space-mb requires a single local session");
+        exit(2);
+    }
     if (c.engine.tp.role == DS4_TP_WORKER) {
         server_log(DS4_LOG_DEFAULT,
                    "ds4-server: --role worker is a serving mode; start tensor-parallel workers with ./ds4");
@@ -15983,6 +16124,11 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    if (cfg.kv_ram_space_mb && !ds4_engine_is_glm53(engine) && !ds4_engine_is_deepseek41(engine)) {
+        server_log(DS4_LOG_DEFAULT, "ds4-server: --kv-ram-space-mb requires GLM 5.3 Flash or DeepSeek V4.1 Flash");
+        ds4_engine_close(engine);
+        return 1;
+    }
     if (cfg.engine.distributed.role == DS4_DISTRIBUTED_WORKER) {
         ds4_dist_generation_options gen = {
             .ctx_size = cfg.ctx_size,
@@ -16035,6 +16181,8 @@ int main(int argc, char **argv) {
             cfg.engine.ssd_streaming).prefill_cap;
     s.tp_leader = tp_leader;
     s.ctx_size = cfg.ctx_size;
+    s.ram.budget = cfg.kv_ram_space_mb * 1024ull * 1024ull;
+    s.ram.min_tokens = cfg.kv_cache.min_tokens;
     s.slot_count = slot_count;
     s.batched_mode = cfg.batched_sessions > 0;
     s.qwen4_batch_mtp = cfg.engine.backend == DS4_BACKEND_METAL &&
@@ -16266,6 +16414,29 @@ static void test_batched_prefill_round_robin(void) {
     slots[0].prefill_waiting = false;
     slots[2].prefill_waiting = false;
     TEST_ASSERT(server_next_prefill_slot_locked(&s) == -1);
+}
+
+static void test_ram_branch_prefixes(void) {
+    ram_cache cache = {.budget = 100, .count = 3, .bytes = 90};
+    const char *keys[] = {"chat", "chat one", "chat two"};
+    for (size_t i = 0; i < cache.count; i++) {
+        ram_checkpoint *entry = &cache.entries[i];
+        entry->text = xstrdup(keys[i]);
+        entry->len = strlen(keys[i]);
+        entry->state.cap = 30 - entry->len - 1;
+    }
+    TEST_ASSERT(ram_match(&cache, "chat one continued") == 1);
+    TEST_ASSERT(ram_match(&cache, "chat two") == 2);
+    TEST_ASSERT(ram_match(&cache, "chat three") == 0);
+    TEST_ASSERT(ram_match(&cache, "cha") == cache.count);
+    TEST_ASSERT(ram_match(&cache, "other") == cache.count);
+    TEST_ASSERT(!ram_make_room(&cache, 101));
+    TEST_ASSERT(ram_match(&cache, "chat two") == 2);
+    TEST_ASSERT(ram_make_room(&cache, 40));
+    TEST_ASSERT(cache.bytes == 60 && cache.count == 2);
+    TEST_ASSERT(ram_match(&cache, "chat two") == 0);
+    TEST_ASSERT(ram_make_room(&cache, 100));
+    TEST_ASSERT(cache.bytes == 0 && cache.count == 0);
 }
 
 static void test_mixed_prefill_quantum_option(void) {
@@ -18239,6 +18410,22 @@ static void test_request_defaults_use_min_p_filtering(void) {
     TEST_ASSERT(r.sampling.min_p == DS4_DEFAULT_MIN_P);
     TEST_ASSERT(!r.ignore_eos);
     request_free(&r);
+}
+
+static void test_request_mtp_switch(void) {
+    request code, prose;
+    request_init(&code, REQ_CHAT, 128);
+    request_init(&prose, REQ_CHAT, 128);
+    const char *off = "false";
+    TEST_ASSERT(request_parse_sampling_or_skip(&off, "ds4_mtp", &prose));
+    TEST_ASSERT(!prose.mtp && code.mtp);
+    const char *on = "true";
+    TEST_ASSERT(request_parse_sampling_or_skip(&on, "ds4_mtp", &code));
+    TEST_ASSERT(code.mtp && !prose.mtp);
+    const char *bad = "\"false\"";
+    TEST_ASSERT(!request_parse_sampling_or_skip(&bad, "ds4_mtp", &code));
+    request_free(&code);
+    request_free(&prose);
 }
 
 static void test_chat_ignore_eos_contract(void) {
@@ -23090,6 +23277,7 @@ static void ds4_server_unit_tests_run(void) {
     test_responses_tool_image_output();
     test_server_image_embedding_cache();
     test_batched_prefill_round_robin();
+    test_ram_branch_prefixes();
     test_mixed_prefill_quantum_option();
     test_multimodal_prefill_resume_frontier();
     test_batched_live_continuation_slot_binding();
@@ -23100,6 +23288,7 @@ static void ds4_server_unit_tests_run(void) {
     test_slot_routing_staleness_tiers();
     test_dispatch_routes_alien_request_to_empty_slot();
     test_request_defaults_use_min_p_filtering();
+    test_request_mtp_switch();
     test_chat_ignore_eos_contract();
     test_reasoning_effort_mapping();
     test_model_alias_thinking_controls();
