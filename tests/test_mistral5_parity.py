@@ -211,10 +211,18 @@ def test_real_checkpoint_converter(tmp: str) -> None:
         {"rank": 2, "token_str": "</s>"},
         {"rank": 3, "token_str": "[INST]"},
         {"rank": 4, "token_str": "[/INST]"},
+        {"rank": 5, "token_str": "[AVAILABLE_TOOLS]"},
+        {"rank": 6, "token_str": "[/AVAILABLE_TOOLS]"},
+        {"rank": 7, "token_str": "[TOOL_RESULTS]"},
+        {"rank": 8, "token_str": "[/TOOL_RESULTS]"},
+        {"rank": 9, "token_str": "[TOOL_CALLS]"},
         {"rank": 17, "token_str": "[SYSTEM_PROMPT]"},
         {"rank": 18, "token_str": "[/SYSTEM_PROMPT]"},
+        {"rank": 32, "token_str": "[ARGS]"},
         {"rank": 34, "token_str": "[THINK]"},
         {"rank": 35, "token_str": "[/THINK]"},
+        {"rank": 36, "token_str": "[MODEL_SETTINGS]"},
+        {"rank": 37, "token_str": "[/MODEL_SETTINGS]"},
     ]
     num_special = 64
     vocab_entries = []
@@ -304,6 +312,10 @@ def test_real_checkpoint_converter(tmp: str) -> None:
 
     out_gguf = os.path.join(tmp, "from_ckpt.gguf")
     run([sys.executable, CONVERTER, "--src", src_dir, "--out", out_gguf, "--quant", "f32"])
+
+    controls = "".join(t["token_str"] for t in specials[1:])
+    dump = run([DS4_BIN, "--cpu", "-m", out_gguf, "--dump-tokens", "--raw", "-p", controls])
+    assert json.loads(dump.stdout.splitlines()[0]) == [t["rank"] for t in specials[1:]], dump.stdout
 
     seq = [1, 70, 71, 72, 73, 74, 75]
     ref_logits = m5c.reference_forward(cfg, syn, seq)
