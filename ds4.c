@@ -46944,12 +46944,53 @@ static qwen4_char_info qwen4_char_at(const char *s, uint64_t len, uint64_t pos) 
     return c;
 }
 
+/* Tekken tries upper* lower+ before upper+ lower*. Marks and uncased
+ * letters belong to both sets, so the first match can end inside a run. */
+static uint64_t tekken_word_end(const char *text, uint64_t len, uint64_t pos) {
+    bool lower = false;
+    uint64_t last_lower = 0;
+    while (pos < len) {
+        qwen4_char_info c = qwen4_char_at(text, len, pos);
+        if (!c.letter && !c.mark) break;
+        if (DS4_QWEN4_CLASS(upper, c.cp)) {
+            if (lower) break;
+        } else {
+            last_lower = c.next;
+            if (DS4_QWEN4_CLASS(lower, c.cp)) lower = true;
+        }
+        pos = c.next;
+    }
+    return last_lower ? last_lower : pos;
+}
+
+/* The v15 pattern groups digits in threes from the right. */
+static uint64_t tekken_numbers(const ds4_vocab *vocab, const char *text, uint64_t len,
+                               uint64_t start, token_vec *out) {
+    uint64_t pos = start, count = 0;
+    while (pos < len) {
+        qwen4_char_info c = qwen4_char_at(text, len, pos);
+        if (!c.number) break;
+        count++;
+        pos = c.next;
+    }
+    while (count) {
+        uint64_t end = start;
+        const unsigned group = (unsigned)((count - 1) % 3) + 1;
+        for (unsigned i = 0; i < group; i++) end = next_utf8_char(text, len, end);
+        bpe_emit_piece(vocab, (ds4_str){text + start, end - start}, out);
+        start = end;
+        count -= group;
+    }
+    return pos;
+}
+
 /* Qwen3.8 pre-tokenization (tokenizer.ggml.pre = "qwen35"), the ordered
  * alternation
  *   (?i:'s|'t|'re|'ve|'m|'ll|'d) | [^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+ | \p{N} |
  *    ?[^\s\p{L}\p{M}\p{N}]+[\r\n]* | \s*[\r\n]+ | \s+(?!\S) | \s+
  * with the Unicode classes generated from the `regex` module. */
 static void bpe_tokenize_text_qwen35(const ds4_vocab *vocab, const char *text, token_vec *out) {
+    const bool tekken = ds4_model_is_mistral5();
     const uint64_t len = strlen(text);
     uint64_t pos = 0;
 
@@ -46958,7 +46999,7 @@ static void bpe_tokenize_text_qwen35(const ds4_vocab *vocab, const char *text, t
         qwen4_char_info cur = qwen4_char_at(text, len, pos);
         if (!cur.valid) break;
 
-        if (cur.cp == '\'' && cur.next < len) {
+        if (!tekken && cur.cp == '\'' && cur.next < len) {
             qwen4_char_info n1 = qwen4_char_at(text, len, cur.next);
             const uint32_t c1 = ascii_tolower_cp(n1.cp);
             if (c1 == 's' || c1 == 't' || c1 == 'm' || c1 == 'd') {
@@ -46979,19 +47020,22 @@ static void bpe_tokenize_text_qwen35(const ds4_vocab *vocab, const char *text, t
 
         /* an optional non-letter prefix, then a run of letters and marks */
         {
-            uint64_t run = UINT64_MAX;
-            if (cur.letter || cur.mark) {
-                run = cur.next;
-            } else if (cur.cp != '\r' && cur.cp != '\n' && !cur.number) {
+            uint64_t run = pos;
+            if (!cur.letter && cur.cp != '\r' && cur.cp != '\n' && !cur.number &&
+                (tekken || !cur.mark)) {
                 qwen4_char_info n1 = qwen4_char_at(text, len, cur.next);
-                if (n1.valid && (n1.letter || n1.mark)) run = n1.next;
+                if (n1.letter || n1.mark) run = cur.next;
             }
-            if (run != UINT64_MAX) {
-                pos = run;
-                while (pos < len) {
-                    qwen4_char_info scan = qwen4_char_at(text, len, pos);
-                    if (!scan.valid || !(scan.letter || scan.mark)) break;
-                    pos = scan.next;
+            if (run != pos || cur.letter || cur.mark) {
+                if (tekken) {
+                    pos = tekken_word_end(text, len, run);
+                } else {
+                    pos = cur.next;
+                    while (pos < len) {
+                        qwen4_char_info scan = qwen4_char_at(text, len, pos);
+                        if (!scan.letter && !scan.mark) break;
+                        pos = scan.next;
+                    }
                 }
                 bpe_emit_piece(vocab, (ds4_str){ text + start, pos - start }, out);
                 continue;
@@ -46999,6 +47043,10 @@ static void bpe_tokenize_text_qwen35(const ds4_vocab *vocab, const char *text, t
         }
 
         if (cur.number) {
+            if (tekken) {
+                pos = tekken_numbers(vocab, text, len, pos, out);
+                continue;
+            }
             pos = cur.next;
             bpe_emit_piece(vocab, (ds4_str){ text + start, pos - start }, out);
             continue;
@@ -47015,12 +47063,12 @@ static void bpe_tokenize_text_qwen35(const ds4_vocab *vocab, const char *text, t
                 pos = punct_pos;
                 while (pos < len) {
                     qwen4_char_info scan = qwen4_char_at(text, len, pos);
-                    if (!scan.valid || scan.space || scan.letter || scan.mark || scan.number) break;
+                    if (!scan.valid || scan.space || scan.letter || (!tekken && scan.mark) || scan.number) break;
                     pos = scan.next;
                 }
                 while (pos < len) {
                     qwen4_char_info scan = qwen4_char_at(text, len, pos);
-                    if (!scan.valid || !(scan.cp == '\r' || scan.cp == '\n')) break;
+                    if (scan.cp != '\r' && scan.cp != '\n' && !(tekken && scan.cp == '/')) break;
                     pos = scan.next;
                 }
                 bpe_emit_piece(vocab, (ds4_str){ text + start, pos - start }, out);
