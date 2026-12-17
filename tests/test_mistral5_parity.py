@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import array
 import base64
+from contextlib import contextmanager
 import json
 import math
 import os
@@ -211,10 +212,18 @@ def test_real_checkpoint_converter(tmp: str) -> None:
         {"rank": 2, "token_str": "</s>"},
         {"rank": 3, "token_str": "[INST]"},
         {"rank": 4, "token_str": "[/INST]"},
+        {"rank": 5, "token_str": "[AVAILABLE_TOOLS]"},
+        {"rank": 6, "token_str": "[/AVAILABLE_TOOLS]"},
+        {"rank": 7, "token_str": "[TOOL_RESULTS]"},
+        {"rank": 8, "token_str": "[/TOOL_RESULTS]"},
+        {"rank": 9, "token_str": "[TOOL_CALLS]"},
         {"rank": 17, "token_str": "[SYSTEM_PROMPT]"},
         {"rank": 18, "token_str": "[/SYSTEM_PROMPT]"},
+        {"rank": 32, "token_str": "[ARGS]"},
         {"rank": 34, "token_str": "[THINK]"},
         {"rank": 35, "token_str": "[/THINK]"},
+        {"rank": 36, "token_str": "[MODEL_SETTINGS]"},
+        {"rank": 37, "token_str": "[/MODEL_SETTINGS]"},
     ]
     num_special = 64
     vocab_entries = []
@@ -304,6 +313,10 @@ def test_real_checkpoint_converter(tmp: str) -> None:
 
     out_gguf = os.path.join(tmp, "from_ckpt.gguf")
     run([sys.executable, CONVERTER, "--src", src_dir, "--out", out_gguf, "--quant", "f32"])
+
+    controls = "".join(t["token_str"] for t in specials[1:])
+    dump = run([DS4_BIN, "--cpu", "-m", out_gguf, "--dump-tokens", "--raw", "-p", controls])
+    assert json.loads(dump.stdout.splitlines()[0]) == [t["rank"] for t in specials[1:]], dump.stdout
 
     seq = [1, 70, 71, 72, 73, 74, 75]
     ref_logits = m5c.reference_forward(cfg, syn, seq)
@@ -541,6 +554,104 @@ def _http_json(url: str, body: dict | None = None) -> dict:
     with urllib.request.urlopen(req, timeout=30) as resp:
         assert resp.status == 200, f"HTTP {resp.status} for {url}"
         return json.loads(resp.read().decode("utf-8", errors="replace"))
+
+
+@contextmanager
+def chat_server(tmp: str, gguf: str, *flags: str):
+    port = _free_port()
+    base = f"http://127.0.0.1:{port}/v1"
+    env = dict(os.environ, DS4_LOCK_FILE=os.path.join(tmp, "chat.lock"))
+    with tempfile.TemporaryFile() as log:
+        proc = subprocess.Popen([DS4_SERVER_BIN, "--cpu", "-m", gguf, "--ctx", "1024",
+                                 "--host", "127.0.0.1", "--port", str(port), *flags],
+                                stderr=log, env=env)
+        try:
+            for _ in range(100):
+                try:
+                    _http_json(base + "/models")
+                    break
+                except OSError:
+                    if proc.poll() is not None:
+                        raise
+                    time.sleep(0.1)
+            else:
+                raise TimeoutError("ds4-server did not become ready")
+            yield base
+        except Exception:
+            log.seek(0)
+            sys.stderr.buffer.write(log.read())
+            raise
+        finally:
+            proc.terminate()
+            proc.wait(timeout=10)
+
+
+def test_server_tool_roundtrip(tmp: str) -> None:
+    if not os.path.exists(DS4_SERVER_BIN):
+        print("[SKIP] server_tool_roundtrip (ds4-server not built)")
+        return
+    cfg = m5c.mini_config(bias_space="logit", with_dsa=True)
+    tokens, special_count = m5c.build_synthetic_tekken_tokens()
+    tokens[32], tokens[36], tokens[37] = "[ARGS]", "[MODEL_SETTINGS]", "[/MODEL_SETTINGS]"
+    tensors = m5c.make_synthetic_weights(cfg)
+    emb, output = tensors["token_embd.weight"][1], tensors["output.weight"][1]
+    output[:] = array.array("f", [0]) * len(output)
+    # A dominant residual coordinate per transition makes greedy generation deterministic.
+    paths = [
+        ["[/INST]", "[THINK]", "?", "[/THINK]", "[TOOL_CALLS]", "f", "[ARGS]", "{", "}", "</s>"],
+        ["[/TOOL_RESULTS]", "O", "K", "</s>"],
+    ]
+    dim = cfg["dim"]
+    axis = 0
+    for path in paths:
+        for src, dst in zip(path, path[1:]):
+            emb[tokens.index(src) * dim + axis] = 1e4
+            output[tokens.index(dst) * dim + axis] = 1
+            axis += 1
+    writer = m5c.GGUFWriter()
+    m5c.write_mistral5_metadata(writer, cfg, tokens, special_count)
+    for name, (shape, values, _) in tensors.items():
+        writer.add_tensor(name, shape, m5c.QTYPE_F32, values.tobytes())
+    gguf = os.path.join(tmp, "tool_mini.gguf")
+    writer.write(gguf)
+
+    with chat_server(tmp, gguf) as base:
+        messages = [dict(role="user", content="go")]
+        tool = dict(type="function", function=dict(name="f", parameters=dict(type="object")))
+        req = dict(model="mistral-5-mini-chat", max_tokens=16, temperature=0, messages=messages, tools=[tool])
+        response = _http_json(base + "/chat/completions", req)
+        first = response["choices"][0]
+        assert first["finish_reason"] == "tool_calls", first
+        assistant = first["message"]
+        assert assistant["reasoning_content"] == "?" and not assistant["content"], assistant
+        call, = assistant["tool_calls"]
+        assert call["function"] == dict(name="f", arguments="{}"), call
+        messages.extend([assistant, dict(role="tool", tool_call_id=call["id"], content="done")])
+        second = _http_json(base + "/chat/completions", req)
+        assert second["choices"][0]["message"]["content"] == "OK", second
+        assert second["usage"]["prompt_tokens_details"]["cached_tokens"] == response["usage"]["total_tokens"], second
+
+        anthropic = dict(model=req["model"], max_tokens=16, temperature=0, system="sys",
+                         messages=messages[:1], tools=[dict(name="f", input_schema=dict(type="object"))])
+        answer = _http_json(base + "/messages", anthropic)
+        assert answer["stop_reason"] == "tool_use", answer
+        use = answer["content"][-1]
+        assert use["type"] == "tool_use" and use["name"] == "f" and use["input"] == {}, use
+        result = dict(type="tool_result", tool_use_id=use["id"], content="done")
+        anthropic["messages"].extend([dict(role="assistant", content=answer["content"]),
+                                      dict(role="user", content=[result])])
+        answer = _http_json(base + "/messages", anthropic)
+        assert answer["content"][-1]["text"] == "OK", answer
+
+        responses = dict(model=req["model"], max_output_tokens=16, temperature=0, input="go",
+                         tools=[dict(type="function", name="f", parameters=dict(type="object"))])
+        answer = _http_json(base + "/responses", responses)
+        item = answer["output"][-1]
+        assert item["type"] == "function_call" and item["name"] == "f" and item["arguments"] == "{}", item
+        responses["input"] = [dict(type="function_call_output", call_id=item["call_id"], output="done")]
+        answer = _http_json(base + "/responses", responses)
+        assert answer["output"][-1]["content"][0]["text"] == "OK", answer
+    print("[PASS] server_tool_roundtrip: generated call, result and cached continuation")
 
 
 def test_server_and_snapshot_roundtrip(tmp: str) -> None:
@@ -884,6 +995,7 @@ def main() -> None:
         test_metal_vs_cpu_parity(tmp)
         test_metal_ssd_streaming_parity(tmp)
         test_server_and_snapshot_roundtrip(tmp)
+        test_server_tool_roundtrip(tmp)
         test_mtp_speculative_parity(tmp)
         test_vision_multimodal_parity(tmp)
         test_tensor_parallel_parity(tmp)
