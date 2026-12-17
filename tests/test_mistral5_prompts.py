@@ -1,18 +1,12 @@
 """Compare ds4-server traces with mistral-common 2.0.0rc1. Pass a v15 tekken.json."""
 
 import json
-import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
-import time
 
-from mistral_common.protocol.instruct.request import ChatCompletionRequest
-from mistral_common.tokens.tokenizers.base import SpecialTokenPolicy
-from mistral_common.tokens.tokenizers.mistral import MistralTokenizer
-
-from test_mistral5_parity import CONVERTER, DS4_SERVER_BIN, _free_port, _http_json
+from test_mistral5_parity import CONVERTER, _http_json, chat_server
 
 
 def cases():
@@ -34,7 +28,10 @@ def cases():
     first = dict(call, function=dict(name="f", arguments='{"city":"París","n":[1,true]}'))
     parallel = dict(role="assistant", tool_calls=[first, second])
     yield dict(messages=[user, parallel, second_result, result], tools=tools), None
-    escapes = '雪\b\f\n\r\t\x01\\"/'
+    for value in ("", None, "null", "1e999", "NaN", "1e16", "1.2345678901234568e16"):
+        history = dict(call, function=dict(name="f", arguments=value))
+        yield dict(messages=[user, dict(role="assistant", tool_calls=[history]), result], tools=tools), None
+    escapes = '雪\b\f\n\r\t\x00\x01\\"/'
     schema = dict(type="object", properties={"p": {"enum": [escapes, "é", None]}}, required=["p"])
     other = dict(name="g", description=escapes, parameters=schema)
     both = tools + [dict(type="function", function=other)]
@@ -46,25 +43,16 @@ def cases():
 
 
 def main(tekken):
+    from mistral_common.protocol.instruct.request import ChatCompletionRequest
+    from mistral_common.tokens.tokenizers.base import SpecialTokenPolicy
+    from mistral_common.tokens.tokenizers.mistral import MistralTokenizer
+
     tok = MistralTokenizer.from_file(tekken)
     with tempfile.TemporaryDirectory() as tmp:
         model = Path(tmp) / "mini.gguf"
         trace = Path(tmp) / "trace"
         subprocess.run([sys.executable, CONVERTER, "--synthetic-mini", "--out", model, "--quant", "f32"], check=True)
-        port = _free_port()
-        base = f"http://127.0.0.1:{port}/v1"
-        proc = subprocess.Popen([DS4_SERVER_BIN, "--cpu", "-m", model, "--ctx", "1024", "--trace", trace,
-                                 "--host", "127.0.0.1", "--port", str(port)],
-                                env=dict(os.environ, DS4_LOCK_FILE=f"{tmp}/ds4.lock"))
-        try:
-            for _ in range(100):
-                try:
-                    _http_json(base + "/models")
-                    break
-                except OSError:
-                    if proc.poll() is not None:
-                        raise
-                    time.sleep(0.1)
+        with chat_server(tmp, model, "--trace", trace) as base:
             for n, (body, effort) in enumerate(cases(), 1):
                 reference = dict(body)
                 if effort:
@@ -80,9 +68,6 @@ def main(tekken):
                 actual = prompts[-1].split(b"\n\n--- generated text ---\n", 1)[0]
                 assert actual == expected.encode(), (n, actual, expected)
             print(f"[PASS] {n} Mistral 5 prompts match mistral-common v15")
-        finally:
-            proc.terminate()
-            proc.wait(timeout=10)
 
 
 if __name__ == "__main__":
