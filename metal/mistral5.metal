@@ -337,9 +337,9 @@ struct ds4_metal_args_m5_gdp_scan {
     uint32_t save_t0;
 };
 
-/* One threadgroup per V head h; threads_per_threadgroup = v_head_dim (32 or 64).
- * Thread j owns column j of S[h, 0..qk_d-1, j] in registers across all T tokens! */
-kernel void kernel_m5_gdp_scan(
+/* A fixed column length lets Metal keep the recurrence state in registers. */
+template <uint D>
+inline void m5_gdp_scan(
         constant ds4_metal_args_m5_gdp_scan & args,
         device const float *q,         /* [T][qk_h * qk_d] */
         device const float *k,         /* [T][qk_h * nh * qk_d] */
@@ -351,11 +351,9 @@ kernel void kernel_m5_gdp_scan(
         device float       *S_buf,     /* [v_h][qk_d][v_d] (updated in-place) */
         device float       *o_out,     /* [T][v_h * v_d] */
         device float       *S_snap_t0, /* [v_h][qk_d][v_d] (written after t==0 when save_t0!=0) */
-        uint tgpig [[threadgroup_position_in_grid]],
-        uint tid   [[thread_index_in_threadgroup]]) {
-    const uint h = tgpig;
-    const uint j = tid;
-    const uint qk_d = args.qk_head_dim;
+        threadgroup float *q_norm, threadgroup float *k_norm, threadgroup float *red,
+        uint h, uint j) {
+    const uint qk_d = D ? D : args.qk_head_dim;
     const uint v_d = args.v_head_dim;
     if (h >= args.v_heads || j >= v_d) return;
 
@@ -373,11 +371,6 @@ kernel void kernel_m5_gdp_scan(
     device float *Sh = S_buf + (uint64_t)h * qk_d * v_d;
     float s_col[128];
     for (uint i = 0; i < qk_d; i++) s_col[i] = Sh[i * v_d + j];
-
-    /* Shared q/k normalized vectors for current step (qk_d <= 128). */
-    threadgroup float q_norm[128];
-    threadgroup float k_norm[128];
-    threadgroup float red[64];
 
     for (uint t = 0; t < args.n_tokens; t++) {
         float ld = -a_exp * m5_softplus(dec_raw[(uint64_t)t * args.v_heads + h] + dt_b);
@@ -444,6 +437,22 @@ kernel void kernel_m5_gdp_scan(
     }
 
     for (uint i = 0; i < qk_d; i++) Sh[i * v_d + j] = s_col[i];
+}
+
+kernel void kernel_m5_gdp_scan(
+        constant ds4_metal_args_m5_gdp_scan & args,
+        device const float *q, device const float *k, device const float *v,
+        device const float *dec_raw, device const float *beta_raw,
+        device const float *a_log, device const float *dt_bias,
+        device float *state, device float *out, device float *snap,
+        uint h [[threadgroup_position_in_grid]], uint j [[thread_index_in_threadgroup]]) {
+    threadgroup float q_norm[128], k_norm[128], red[64];
+    if (args.qk_head_dim == 128)
+        m5_gdp_scan<128>(args, q, k, v, dec_raw, beta_raw, a_log, dt_bias, state, out, snap,
+                         q_norm, k_norm, red, h, j);
+    else
+        m5_gdp_scan<0>(args, q, k, v, dec_raw, beta_raw, a_log, dt_bias, state, out, snap,
+                       q_norm, k_norm, red, h, j);
 }
 
 /* --- 7. Gated DeltaProduct: Mamba2 Grouped Gated RMSNorm ---------------- */
