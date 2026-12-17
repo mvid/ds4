@@ -47688,6 +47688,22 @@ void ds4_tokenize_text(ds4_engine *e, const char *text, ds4_tokens *out) {
 }
 
 static bool special_token_at(const ds4_vocab *vocab, const char *p, int *token, size_t *len) {
+    if (ds4_model_is_mistral5()) {
+        if (*p == '<') {
+            if (!strncmp(p, "<s>", 3)) { *token = vocab->bos_id; *len = 3; }
+            else if (!strncmp(p, "</s>", 4)) { *token = vocab->eos_id; *len = 4; }
+            else return false;
+            return *token >= 0;
+        }
+        if (*p != '[') return false;
+        /* Tekken reserves the first vocabulary entries for control tokens. */
+        size_t n = 1;
+        while (n < 32 && p[n] && p[n] != ']') n++;
+        if (p[n] != ']') return false;
+        *len = n + 1;
+        return table_get(&vocab->token_to_id, p, *len, token) &&
+               *token < vocab->tiktoken_bpe_min_id;
+    }
     struct special {
         const char *text;
         int token;
@@ -47717,19 +47733,6 @@ static bool special_token_at(const ds4_vocab *vocab, const char *p, int *token, 
         {"<|im_start|>",           vocab->im_start_id},
         {"<|im_end|>",             vocab->im_end_id},
         {"<|endoftext|>",          vocab->endoftext_id},
-        {"<s>",                    ds4_model_is_mistral5() ? vocab->bos_id : -1},
-        {"</s>",                   ds4_model_is_mistral5() ? vocab->eos_id : -1},
-        {"[INST]",                 vocab->inst_start_id},
-        {"[/INST]",                vocab->inst_end_id},
-        {"[SYSTEM_PROMPT]",        vocab->sys_start_id},
-        {"[/SYSTEM_PROMPT]",       vocab->sys_end_id},
-        {"[MODEL_SETTINGS]",       vocab->settings_start_id},
-        {"[/MODEL_SETTINGS]",      vocab->settings_end_id},
-        {"[THINK]",                ds4_model_is_mistral5() ? vocab->think_start_id : -1},
-        {"[/THINK]",               ds4_model_is_mistral5() ? vocab->think_end_id : -1},
-        {"[TOOL_CALLS]",           ds4_model_is_mistral5() ? vocab->tool_call_start_id : -1},
-        {"[TOOL_RESULTS]",         ds4_model_is_mistral5() ? vocab->tool_response_start_id : -1},
-        {"[/TOOL_RESULTS]",        ds4_model_is_mistral5() ? vocab->tool_response_end_id : -1},
     };
 
     for (size_t i = 0; i < sizeof(specials) / sizeof(specials[0]); i++) {

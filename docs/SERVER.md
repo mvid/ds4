@@ -51,6 +51,10 @@ Max only with sufficient context; otherwise it falls back to normal thinking.
 `xhigh` maps to normal thinking, not Think Max. Use `think:false`, a disabled
 thinking object, or a non-thinking model alias for direct answers.
 
+For Mistral 5, `reasoning_effort` defaults to `high`. `medium` also selects
+`high`. `low` and `max` select the corresponding Mistral settings at any
+context size. `none` uses `low` without starting a thinking block.
+
 ## Multiple sessions
 
 ```sh
