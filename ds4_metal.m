@@ -55174,9 +55174,8 @@ int ds4_gpu_m5_attn_nope_mqa_tensor(
         !qwen4_bind_tensor(&b[4], out, (uint64_t)n_tokens * n_heads * head_dim * sizeof(float), "m5 attn out")) {
         return 0;
     }
-    const NSUInteger tg = head_dim >= 128u ? 128u : 64u;
     return m5_dispatch(M5_K_ATTN_NOPE_MQA, &args, sizeof(args), b, 5,
-                       MTLSizeMake(n_heads, n_tokens, 1), MTLSizeMake(tg, 1, 1));
+                       MTLSizeMake(n_heads, n_tokens, 1), MTLSizeMake(256, 1, 1));
 }
 
 int ds4_gpu_m5_moe_router_tensor(
