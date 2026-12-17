@@ -54872,6 +54872,7 @@ enum {
     M5_K_GDP_SCAN,
     M5_K_GDP_GATED_RMS,
     M5_K_KV_STORE,
+    M5_K_DSA_SCORES,
     M5_K_DSA_SELECT,
     M5_K_ATTN_NOPE_MQA,
     M5_K_MOE_ROUTER,
@@ -54895,6 +54896,7 @@ static const char *const m5_kernel_names[M5_K_COUNT] = {
     "kernel_m5_gdp_scan",
     "kernel_m5_gdp_gated_rms",
     "kernel_m5_kv_store",
+    "kernel_m5_dsa_scores",
     "kernel_m5_dsa_select",
     "kernel_m5_attn_nope_mqa",
     "kernel_m5_moe_router",
@@ -55151,8 +55153,26 @@ int ds4_gpu_m5_dsa_select_tensor(
         !qwen4_bind_tensor(&b[4], sel, (uint64_t)n_tokens * top_k * sizeof(int32_t), "m5 dsa sel")) {
         return 0;
     }
-    return m5_dispatch(M5_K_DSA_SELECT, &args, sizeof(args), b, 5,
-                       MTLSizeMake(n_tokens, 1, 1), MTLSizeMake(256, 1, 1));
+    const uint32_t width = pos0 + n_tokens;
+    if (!m5_dispatch(M5_K_DSA_SCORES, &args, sizeof(args), b, 5,
+                     MTLSizeMake(((NSUInteger)width + 63u) / 64u, n_tokens, 1), MTLSizeMake(64, 1, 1))) return 0;
+    if (width <= top_k) return 1;
+
+    /* Leave dense rows in causal order. The sparse suffix keeps the same score stride. */
+    const uint32_t dense = pos0 < top_k ? top_k - pos0 : 0;
+    args.pos0 += dense;
+    args.n_tokens -= dense;
+    b[3].off += (NSUInteger)dense * width * sizeof(float);
+    b[4].off += (NSUInteger)dense * top_k * sizeof(int32_t);
+    /* Radix selection sorts by descending score, then ascending key id.
+     * For small K, repeated argmax costs less than the histogram passes. */
+    @autoreleasepool {
+        if (top_k >= 64u && top_k <= 2048u && width <= (1u << 23) &&
+            ds4_gpu_indexer_topk_select(b[4].buf, b[4].off, b[3].buf, b[3].off,
+                                        width, args.n_tokens, top_k, nil, 0, NULL)) return 1;
+    }
+    return m5_dispatch(M5_K_DSA_SELECT, &args, sizeof(args), b + 3, 2,
+                       MTLSizeMake(args.n_tokens, 1, 1), MTLSizeMake(256, 1, 1));
 }
 
 int ds4_gpu_m5_attn_nope_mqa_tensor(
@@ -55174,9 +55194,8 @@ int ds4_gpu_m5_attn_nope_mqa_tensor(
         !qwen4_bind_tensor(&b[4], out, (uint64_t)n_tokens * n_heads * head_dim * sizeof(float), "m5 attn out")) {
         return 0;
     }
-    const NSUInteger tg = head_dim >= 128u ? 128u : 64u;
     return m5_dispatch(M5_K_ATTN_NOPE_MQA, &args, sizeof(args), b, 5,
-                       MTLSizeMake(n_heads, n_tokens, 1), MTLSizeMake(tg, 1, 1));
+                       MTLSizeMake(n_heads, n_tokens, 1), MTLSizeMake(256, 1, 1));
 }
 
 int ds4_gpu_m5_moe_router_tensor(

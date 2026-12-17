@@ -527,50 +527,59 @@ struct ds4_metal_args_m5_dsa_select {
     uint32_t top_k;
 };
 
-/* One threadgroup per token t: score all causal keys 0..pos0+t, then pick top_k. */
-kernel void kernel_m5_dsa_select(
+/* Keep each dot product serial, but distribute the keys across the GPU. */
+kernel void kernel_m5_dsa_scores(
         constant ds4_metal_args_m5_dsa_select & args,
         device const float *qi,    /* [T][ih * id] */
         device const float *wi,    /* [T][ih] */
         device const float *idx_k, /* [cap][id] */
         device float       *scores,/* [T][pos0 + T] scratch */
         device int32_t     *sel,   /* [T][top_k] */
-        uint tgpig [[threadgroup_position_in_grid]],
-        uint tid   [[thread_index_in_threadgroup]],
-        uint tg_sz [[threads_per_threadgroup]]) {
-    const uint t = tgpig;
-    if (t >= args.n_tokens) return;
+        uint2 gid [[thread_position_in_grid]]) {
+    const uint j = gid.x, t = gid.y;
+    const uint stride = args.pos0 + args.n_tokens;
+    if (j >= stride) return;
     const uint n_keys = args.pos0 + t + 1u;
-    const uint ih = args.idx_heads;
-    const uint id = args.idx_head_dim;
-    const uint K = args.top_k;
-    const uint stride_sc = args.pos0 + args.n_tokens;
-    device int32_t *selt = sel + (uint64_t)t * K;
-
-    if (n_keys <= K) {
-        for (uint j = tid; j < n_keys; j += tg_sz) selt[j] = (int32_t)j;
+    if (n_keys <= args.top_k) {
+        if (j < n_keys) sel[(uint64_t)t * args.top_k + j] = (int32_t)j;
         return;
     }
 
+    device float *sct = scores + (uint64_t)t * stride;
+    if (j >= n_keys) {
+        /* Radix selection reads the full row, including future keys. */
+        sct[j] = -INFINITY;
+        return;
+    }
+    const uint ih = args.idx_heads;
+    const uint id = args.idx_head_dim;
     const float w_scale = rsqrt((float)(ih * id));
     device const float *qit = qi + (uint64_t)t * ih * id;
     device const float *wit = wi + (uint64_t)t * ih;
-    device float *sct = scores + (uint64_t)t * stride_sc;
-
-    for (uint j = tid; j < n_keys; j += tg_sz) {
-        device const float *kj = idx_k + (uint64_t)j * id;
-        float sc = 0.0f;
-        for (uint h = 0; h < ih; h++) {
-            device const float *qih = qit + (uint64_t)h * id;
-            float dot = 0.0f;
-            for (uint d = 0; d < id; d++) dot += qih[d] * kj[d];
-            if (dot > 0.0f) sc += (wit[h] * w_scale) * dot;
-        }
-        sct[j] = sc;
+    device const float *kj = idx_k + (uint64_t)j * id;
+    float sc = 0.0f;
+    for (uint h = 0; h < ih; h++) {
+        device const float *qih = qit + (uint64_t)h * id;
+        float dot = 0.0f;
+        for (uint d = 0; d < id; d++) dot += qih[d] * kj[d];
+        if (dot > 0.0f) sc += (wit[h] * w_scale) * dot;
     }
-    threadgroup_barrier(mem_flags::mem_device);
+    /* Radix keys must give both signs of zero the same rank. */
+    sct[j] = as_type<uint>(sc) == 0x80000000u ? 0.0f : sc;
+}
 
-    /* Iterative parallel argmax extraction for K elements (exact tie-break on smaller j). */
+/* Ordered fallback for shapes or devices outside the radix selector's limits. */
+kernel void kernel_m5_dsa_select(
+        constant ds4_metal_args_m5_dsa_select & args,
+        device float *scores,
+        device int32_t *sel,
+        uint t [[threadgroup_position_in_grid]],
+        uint tid [[thread_index_in_threadgroup]],
+        uint tg_sz [[threads_per_threadgroup]]) {
+    const uint n_keys = args.pos0 + t + 1u;
+    const uint K = args.top_k;
+    device float *sct = scores + (uint64_t)t * (args.pos0 + args.n_tokens);
+    device int32_t *selt = sel + (uint64_t)t * K;
     threadgroup float best_v[256];
     threadgroup uint  best_j[256];
     for (uint k = 0; k < K; k++) {
@@ -596,7 +605,8 @@ kernel void kernel_m5_dsa_select(
         }
         if (tid == 0) {
             selt[k] = (int32_t)best_j[0];
-            sct[best_j[0]] = -3.402823466e+38f;
+            /* A real score can equal -FLT_MAX. */
+            sct[best_j[0]] = -INFINITY;
         }
         threadgroup_barrier(mem_flags::mem_device);
     }
@@ -611,8 +621,7 @@ struct ds4_metal_args_m5_attn {
     uint32_t dsa_top_k; /* 0 = dense causal, >0 = sparse sel */
 };
 
-/* One threadgroup per (head h, token t); tg_sz = 128 (or head_dim if <= 256).
- * Online softmax over causal (or DSA-selected) keys. */
+/* Each SIMD group scores one key. Consume scores in causal or DSA order. */
 kernel void kernel_m5_attn_nope_mqa(
         constant ds4_metal_args_m5_attn & args,
         device const float   *q,    /* [T][H * HD] */
@@ -620,10 +629,10 @@ kernel void kernel_m5_attn_nope_mqa(
         device const float   *kv_v, /* [cap][KV_H * HD] */
         device const int32_t *sel,  /* [T][dsa_top_k] (when dsa_top_k > 0) */
         device float         *out,  /* [T][H * HD] */
-        uint2 tgpig  [[threadgroup_position_in_grid]],
-        uint  tid    [[thread_index_in_threadgroup]],
-        uint2 tg_sz2 [[threads_per_threadgroup]]) {
-    const uint tg_sz = tg_sz2.x;
+        uint2 tgpig [[threadgroup_position_in_grid]],
+        ushort tid [[thread_index_in_threadgroup]],
+        ushort lane [[thread_index_in_simdgroup]],
+        ushort sg [[simdgroup_index_in_threadgroup]]) {
     const uint h = tgpig.x;
     const uint t = tgpig.y;
     if (h >= args.n_heads || t >= args.n_tokens) return;
@@ -640,50 +649,59 @@ kernel void kernel_m5_attn_nope_mqa(
     device const float *qh = q + (uint64_t)t * args.n_heads * HD + (uint64_t)h * HD;
     device const int32_t *selt = use_sel ? (sel + (uint64_t)t * args.dsa_top_k) : nullptr;
 
-    /* Load qh into threadgroup memory (HD <= 256) */
-    threadgroup float q_sh[256];
-    for (uint d = tid; d < HD; d += tg_sz) q_sh[d] = qh[d] * scale;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    /* Each thread accumulates up to 4 dims of output (HD <= 256, tg_sz >= 64) */
-    float o_acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    constexpr uint groups = 8;
+    threadgroup float scores[groups];
+    float query[8];
+    #pragma unroll
+    for (uint i = 0; i < 8; i++) {
+        const uint d = lane + i * 32u;
+        query[i] = d < HD ? qh[d] * scale : 0.0f;
+    }
+    float acc = 0.0f;
     float m_run = -3.402823466e+38f;
     float l_run = 0.0f;
-
-    threadgroup float red[256];
-    for (uint s = 0; s < n_keys; s++) {
-        const uint j = use_sel ? (uint)selt[s] : s;
-        device const float *kj = kv_k + (uint64_t)j * KV_DIM + (uint64_t)kvh * HD;
-        device const float *vj = kv_v + (uint64_t)j * KV_DIM + (uint64_t)kvh * HD;
-
-        float dot = 0.0f;
-        for (uint d = tid; d < HD; d += tg_sz) dot += q_sh[d] * kj[d];
-        red[tid] = dot;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint st = tg_sz >> 1; st > 0; st >>= 1) {
-            if (tid < st) red[tid] += red[tid + st];
-            threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint s = 0; s < n_keys; s += groups) {
+        const uint count = min(groups, n_keys - s);
+        if (sg < count) {
+            #pragma clang fp reassociate(off)
+            const uint j = use_sel ? (uint)selt[s + sg] : s + sg;
+            device const float *kj = kv_k + (uint64_t)j * KV_DIM + (uint64_t)kvh * HD;
+            float4 partial = 0.0f;
+            #pragma unroll
+            for (uint i = 0; i < 8; i++) {
+                const uint d = lane + i * 32u;
+                if (d < HD) partial[i & 3u] += query[i] * kj[d];
+            }
+            float score = (partial.x + partial.z) + (partial.y + partial.w);
+            #pragma unroll
+            for (ushort step = 16; step; step >>= 1) score += simd_shuffle_down(score, step);
+            if (lane == 0) scores[sg] = score;
         }
-        const float score = red[0];
-        const float m_new = max(m_run, score);
-        const float alpha = m_run > -1.0e30f ? exp(m_run - m_new) : 0.0f;
-        const float p = exp(score - m_new);
-        l_run = l_run * alpha + p;
-        m_run = m_new;
-
-        uint slot = 0;
-        for (uint d = tid; d < HD; d += tg_sz, slot++) {
-            o_acc[slot] = o_acc[slot] * alpha + p * vj[d];
+        float values[groups];
+        #pragma unroll
+        for (uint i = 0; i < groups; i++) {
+            if (i < count && tid < HD) {
+                const uint j = use_sel ? (uint)selt[s + i] : s + i;
+                values[i] = kv_v[(uint64_t)j * KV_DIM + (uint64_t)kvh * HD + tid];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma unroll
+        for (uint i = 0; i < groups; i++) {
+            if (i >= count) break;
+            const float score = scores[i];
+            const float m_new = max(m_run, score);
+            const float alpha = m_run > -1.0e30f ? exp(m_run - m_new) : 0.0f;
+            const float p = exp(score - m_new);
+            l_run = l_run * alpha + p;
+            m_run = m_new;
+            if (tid < HD) acc = acc * alpha + p * values[i];
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
     device float *oh = out + (uint64_t)t * args.n_heads * HD + (uint64_t)h * HD;
-    const float inv_l = l_run > 0.0f ? (1.0f / l_run) : 0.0f;
-    uint slot = 0;
-    for (uint d = tid; d < HD; d += tg_sz, slot++) {
-        oh[d] = o_acc[slot] * inv_l;
-    }
+    if (tid < HD) oh[tid] = acc * (l_run > 0.0f ? 1.0f / l_run : 0.0f);
 }
 
 /* --- 9. Latent Shortcut MoE Router -------------------------------------- */

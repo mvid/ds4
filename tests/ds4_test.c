@@ -536,6 +536,77 @@ cleanup:
     test_restore_env("DS4_QWEN4_SPEC_FORCE_ACCEPT", saved_force);
 }
 
+static void test_ram_branch(void) {
+    ds4_engine *engine = test_get_engine(false);
+    if (!engine || (!ds4_engine_is_glm53(engine) && !ds4_engine_is_deepseek41(engine))) {
+        puts("ram-branch: GLM 5.3 Flash or DeepSeek V4.1 Flash required, skipped");
+        return;
+    }
+    server s = {.engine = engine};
+    server_slot slot;
+    test_server_bind_slot(&s, &slot);
+    TEST_ASSERT(ds4_session_create(&slot.session, engine, 1024) == 0);
+    if (!slot.session) return;
+    pthread_mutex_init(&s.inference_mu, NULL);
+    pthread_mutex_init(&s.tool_mu, NULL);
+
+    ds4_tokens parent = {0}, effective = {0}, other = {0};
+    char err[160] = {0};
+    ds4_encode_chat_prompt(engine, NULL, "Name a fruit.", DS4_THINK_NONE, &parent);
+    TEST_ASSERT(ds4_session_sync(slot.session, &parent, err, sizeof(err)) == 0);
+    slot_refresh_live_text(&s, &slot);
+    buf text = {0};
+    buf_puts(&text, slot.live_text);
+    buf_puts(&text, "Apple");
+    request child = {.api = API_OPENAI, .kind = REQ_CHAT, .prompt_text = text.ptr};
+    s.ram.budget = ds4_session_payload_bytes(slot.session) + slot.live_text_len + 2;
+    TEST_ASSERT(ram_branch(&s, &slot, &child, parent.len, &effective) == 0);
+    TEST_ASSERT(s.ram.count == 1 && s.ram.bytes == s.ram.budget);
+    if (!s.ram.count) goto cleanup;
+
+    const int token = ds4_session_argmax(slot.session);
+    TEST_ASSERT(ds4_session_eval(slot.session, token, err, sizeof(err)) == 0);
+    child.image_count = 1;
+    TEST_ASSERT(ram_branch(&s, &slot, &child, 0, &effective) == 0);
+    TEST_ASSERT(ds4_session_pos(slot.session) == parent.len + 1);
+    child.image_count = 0;
+    TEST_ASSERT(ram_branch(&s, &slot, &child, 0, &effective) == parent.len);
+    TEST_ASSERT(ds4_session_argmax(slot.session) == token);
+    TEST_ASSERT(effective.len > parent.len);
+    TEST_ASSERT(ds4_session_common_prefix(slot.session, &effective) == parent.len);
+    TEST_ASSERT(ds4_session_sync(slot.session, &effective, err, sizeof(err)) == 0);
+
+    ds4_encode_chat_prompt(engine, NULL, "Name a city.", DS4_THINK_NONE, &other);
+    TEST_ASSERT(ds4_session_sync(slot.session, &other, err, sizeof(err)) == 0);
+    slot_refresh_live_text(&s, &slot);
+    s.ram.budget += ds4_session_payload_bytes(slot.session) + slot.live_text_len + 2;
+    TEST_ASSERT(ram_branch(&s, &slot, &child, 0, &effective) == parent.len);
+    TEST_ASSERT(s.ram.count == 2 && s.ram.bytes == s.ram.budget);
+    TEST_ASSERT(ds4_session_argmax(slot.session) == token);
+
+    /* A torn restore must leave the next full sync free to rebuild. */
+    if (s.ram.count) s.ram.entries[0].state.len--;
+    TEST_ASSERT(ram_branch(&s, &slot, &child, 0, &effective) == 0);
+    TEST_ASSERT(!ds4_session_checkpoint_valid(slot.session) && s.ram.count == 1);
+    TEST_ASSERT(ds4_session_sync(slot.session, &parent, err, sizeof(err)) == 0);
+    TEST_ASSERT(ds4_session_argmax(slot.session) == token);
+    char *other_text = render_tokens_text(engine, &other, NULL);
+    child.prompt_text = other_text;
+    TEST_ASSERT(ram_branch(&s, &slot, &child, 0, &effective) == other.len);
+    TEST_ASSERT(ds4_session_common_prefix(slot.session, &other) == other.len);
+    free(other_text);
+cleanup:
+    ds4_tokens_free(&other);
+    while (s.ram.count) ram_drop(&s.ram, s.ram.count - 1);
+    buf_free(&text);
+    free(slot.live_text);
+    ds4_tokens_free(&effective);
+    ds4_tokens_free(&parent);
+    ds4_session_free(slot.session);
+    pthread_mutex_destroy(&s.inference_mu);
+    pthread_mutex_destroy(&s.tool_mu);
+}
+
 static void test_session_snapshot_roundtrip(void) {
     ds4_engine *engine = test_get_engine(false);
     if (!engine) return;
@@ -741,6 +812,36 @@ static void test_session_snapshot_roundtrip(void) {
                 "ds4-test: GLM MTP context reuse single=%d double=%d\n",
                 reuse_single,
                 reuse_double);
+        if (ds4_engine_is_glm53(engine)) {
+            /* Compare a live MTP -> plain -> MTP transition with a clean draft window. */
+            for (int i = 0; i < 8; i++) {
+                const int next = ds4_session_argmax(restored);
+                TEST_ASSERT(ds4_session_eval(restored, next, err, sizeof(err)) == 0);
+            }
+            ds4_session_snapshot_free(&snapshot);
+            TEST_ASSERT(ds4_session_save_snapshot(restored, &snapshot, err, sizeof(err)) == 0);
+            if (!snapshot.ptr) goto cleanup;
+            for (int pass = 0; pass < 2; pass++) {
+                if (pass) {
+                    TEST_ASSERT(ds4_session_load_snapshot(restored, &snapshot, err, sizeof(err)) == 0);
+                }
+                for (int i = 0; i < GLM_MTP_SNAPSHOT_CYCLES; i++) {
+                    int tokens[2];
+                    int n = ds4_session_eval_speculative_argmax(
+                        restored, ds4_session_argmax(restored), 2, -1, tokens, 2, err, sizeof(err));
+                    TEST_ASSERT(n >= 1 && n <= 2);
+                    if (n < 1 || n > 2) goto cleanup;
+                    if (!i) TEST_ASSERT(n == 1);
+                    if (!pass) {
+                        reference_counts[i] = n;
+                        memcpy(reference_accepted + 2 * i, tokens, n * sizeof(int));
+                    } else {
+                        TEST_ASSERT(n == reference_counts[i]);
+                        TEST_ASSERT(!memcmp(reference_accepted + 2 * i, tokens, n * sizeof(int)));
+                    }
+                }
+            }
+        }
     }
 
 cleanup:
@@ -7359,6 +7460,7 @@ static const ds4_test_entry test_entries[] = {
     {"--qwen4-prefill-checkpoints", "qwen4-prefill-checkpoints", "Qwen chunk checkpoints restore matching logits and state", test_qwen_prefill_checkpoints},
     {"--qwen4-restore-reuse", "qwen4-restore-reuse", "Qwen restore discards old verifier state and rejects truncated payloads", test_qwen_restore_reused_session},
     {"--session-snapshot", "session-snapshot", "session snapshot and recurrent-state round trip", test_session_snapshot_roundtrip},
+    {"--ram-branch", "ram-branch", "Chat branch restore, image isolation and recovery from truncation", test_ram_branch},
     {"--session-rewind", "session-rewind", "Qwen3.8 rewind by snapshot restore and by replay", test_session_rewind_replay},
     {"--prompt-prefix-qwen", "prompt-prefix-qwen", "Qwen prefix import closes each turn once", test_prompt_prefix_qwen_turn_close},
     {"--session-rewind-resample", "session-rewind-resample", "exact-sampling tool-boundary resample rewind restores the block-start state", test_session_rewind_resample_boundary},
@@ -7419,6 +7521,7 @@ static void test_print_help(const char *prog) {
 
 static const ds4_test_entry *test_find_entry(const char *arg) {
 #ifndef DS4_NO_GPU
+    if (!strcmp(arg, "--glm-ram-branch")) arg = "--ram-branch";
     if (!strcmp(arg, "--metal-mpp-equivalence")) {
         arg = "--metal-tensor-equivalence";
     }
