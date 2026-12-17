@@ -325,75 +325,94 @@ static bool json_bool(const char **p, bool *out) {
  * the whole C stack before the request is rejected. */
 #define JSON_MAX_NESTING 256
 
-static bool json_skip_value_depth(const char **p, int depth);
+/* Raw tool values go back on the wire. strtod also accepts NaN, hex and leading zeroes. */
+static bool json_skip_number_literal(const char **p, bool integer) {
+    const char *s = *p;
+    if (*s == '-') s++;
+    if (*s == '0') s++;
+    else {
+        if (*s < '1' || *s > '9') return false;
+        s += strspn(s, "0123456789");
+    }
+    if (!integer && *s == '.') {
+        s++;
+        size_t n = strspn(s, "0123456789");
+        if (!n) return false;
+        s += n;
+    }
+    if (!integer && (*s == 'e' || *s == 'E')) {
+        s++;
+        if (*s == '+' || *s == '-') s++;
+        size_t n = strspn(s, "0123456789");
+        if (!n) return false;
+        s += n;
+    }
+    *p = s;
+    return true;
+}
 
-static bool json_skip_array_depth(const char **p, int depth) {
-    if (depth >= JSON_MAX_NESTING) return false;
-    json_ws(p);
-    if (**p != '[') return false;
+static void json_skip_ws(const char **p, bool strict) {
+    if (strict) *p += strspn(*p, " \t\r\n");
+    else json_ws(p);
+}
+
+static bool json_skip_string(const char **p, bool strict) {
+    if (**p != '"') return false;
     (*p)++;
-    json_ws(p);
-    if (**p == ']') {
+    while (**p && **p != '"') {
+        if (strict && (unsigned char)**p < 0x20) return false;
+        if (**p == '\\') {
+            if ((*p)[1] == 'u') {
+                uint32_t cp;
+                if (!json_u16(p, &cp)) return false;
+                continue;
+            }
+            (*p)++;
+            if (!**p || !strchr("\"\\/bfnrt", **p)) return false;
+        }
+        (*p)++;
+    }
+    if (**p != '"') return false;
+    (*p)++;
+    return true;
+}
+
+static bool json_skip_value_depth(const char **p, int depth, bool strict) {
+    json_skip_ws(p, strict);
+    if (**p == '"') return json_skip_string(p, strict);
+    if (**p == '{' || **p == '[') {
+        if (depth >= JSON_MAX_NESTING) return false;
+        const bool object = **p == '{';
+        const char close = object ? '}' : ']';
+        (*p)++;
+        json_skip_ws(p, strict);
+        if (**p != close) {
+            for (;;) {
+                if (object) {
+                    if (!json_skip_string(p, strict)) return false;
+                    json_skip_ws(p, strict);
+                    if (**p != ':') return false;
+                    (*p)++;
+                }
+                if (!json_skip_value_depth(p, depth + 1, strict)) return false;
+                json_skip_ws(p, strict);
+                if (**p == close) break;
+                if (**p != ',') return false;
+                (*p)++;
+                json_skip_ws(p, strict);
+            }
+        }
         (*p)++;
         return true;
     }
-    for (;;) {
-        if (!json_skip_value_depth(p, depth + 1)) return false;
-        json_ws(p);
-        if (**p == ']') {
-            (*p)++;
-            return true;
-        }
-        if (**p != ',') return false;
-        (*p)++;
-    }
-}
-
-static bool json_skip_object_depth(const char **p, int depth) {
-    if (depth >= JSON_MAX_NESTING) return false;
-    json_ws(p);
-    if (**p != '{') return false;
-    (*p)++;
-    json_ws(p);
-    if (**p == '}') {
-        (*p)++;
-        return true;
-    }
-    for (;;) {
-        char *key = NULL;
-        if (!json_string(p, &key)) return false;
-        free(key);
-        json_ws(p);
-        if (**p != ':') return false;
-        (*p)++;
-        if (!json_skip_value_depth(p, depth + 1)) return false;
-        json_ws(p);
-        if (**p == '}') {
-            (*p)++;
-            return true;
-        }
-        if (**p != ',') return false;
-        (*p)++;
-    }
-}
-
-static bool json_skip_value_depth(const char **p, int depth) {
-    json_ws(p);
-    if (**p == '"') {
-        char *s = NULL;
-        bool ok = json_string(p, &s);
-        free(s);
-        return ok;
-    }
-    if (**p == '{') return json_skip_object_depth(p, depth);
-    if (**p == '[') return json_skip_array_depth(p, depth);
     if (json_lit(p, "true") || json_lit(p, "false") || json_lit(p, "null")) return true;
+    if (strict) return json_skip_number_literal(p, false);
     double v = 0.0;
     return json_number(p, &v);
 }
 
 static bool json_skip_value(const char **p) {
-    return json_skip_value_depth(p, 0);
+    return json_skip_value_depth(p, 0, false);
 }
 
 static bool json_raw_value(const char **p, char **out) {
@@ -6419,11 +6438,40 @@ static void trim_const_span(const char **start, const char **end) {
     while (*end > *start && isspace((unsigned char)(*end)[-1])) (*end)--;
 }
 
+/* GLM's XML tags carry no type. Keep unknown and ambiguous fields as text. */
+static bool glm_arg_is_json(const tool_schema_order *order, const char *key, const char *value) {
+    if (!order) return false;
+    int i = 0;
+    while (i < order->len && strcmp(order->prop[i], key)) i++;
+    if (i == order->len) return false;
+
+    json_args schema = {0};
+    if (!json_args_parse(order->prop_schema[i], &schema)) return false;
+    int idx = json_args_find_unused(&schema, "type");
+    const char *type = idx >= 0 && schema.v[idx].is_string ? schema.v[idx].value : "";
+    const char *p = value;
+    json_skip_ws(&p, true);
+    bool raw;
+    if (!strcmp(type, "integer") || !strcmp(type, "number")) {
+        raw = json_skip_number_literal(&p, !strcmp(type, "integer"));
+    } else {
+        raw = ((!strcmp(type, "array") && *p == '[') ||
+               (!strcmp(type, "object") && *p == '{') ||
+               (!strcmp(type, "boolean") && (*p == 't' || *p == 'f')) ||
+               (!strcmp(type, "null") && *p == 'n')) &&
+              json_skip_value_depth(&p, 0, true);
+    }
+    json_args_free(&schema);
+    json_skip_ws(&p, true);
+    return raw && !*p;
+}
+
 static bool parse_glm_generated_message_ex(const char *text,
                                            bool require_thinking_closed,
                                            char **content_out,
                                            char **reasoning_out,
-                                           tool_calls *calls) {
+                                           tool_calls *calls,
+                                           const tool_schema_orders *orders) {
     static const char tool_start[] = "<tool_call>";
     static const char tool_end[] = "</tool_call>";
     static const char arg_key_start[] = "<arg_key>";
@@ -6478,6 +6526,7 @@ static bool parse_glm_generated_message_ex(const char *text,
         trim_const_span(&name_start, &name_end);
         if (name_end <= name_start) return false;
         char *name = xstrndup(name_start, (size_t)(name_end - name_start));
+        const tool_schema_order *order = tool_schema_orders_find(orders, name);
         p = name_end;
 
         buf args = {0};
@@ -6523,12 +6572,10 @@ static bool parse_glm_generated_message_ex(const char *text,
                 buf_free(&args);
                 return false;
             }
-            char *raw_value = xstrndup(p, (size_t)(value_end - p));
-            char *value = xstrdup(raw_value);
+            char *value = xstrndup(p, (size_t)(value_end - p));
             ds4_tool_text_unescape(value, arg_value_end);
-            tool_call_json_args_add(&args, key, value, "true");
+            tool_call_json_args_add(&args, key, value, glm_arg_is_json(order, key, value) ? "false" : "true");
             free(key);
-            free(raw_value);
             free(value);
             p = value_end + strlen(arg_value_end);
         }
@@ -6764,24 +6811,30 @@ static bool parse_qwen_generated_message_ex(const char *text,
     return true;
 }
 
+static bool parse_generated_with_schema(server_model_syntax syntax,
+                                        const char *text, bool require_thinking_closed,
+                                        char **content_out, char **reasoning_out,
+                                        tool_calls *calls, const tool_schema_orders *orders) {
+    if (syntax == SERVER_MODEL_SYNTAX_GLM) {
+        return parse_glm_generated_message_ex(text, require_thinking_closed,
+                                              content_out, reasoning_out, calls, orders);
+    }
+    if (syntax == SERVER_MODEL_SYNTAX_QWEN) {
+        return parse_qwen_generated_message_ex(text, require_thinking_closed,
+                                               content_out, reasoning_out, calls, orders);
+    }
+    return parse_deepseek_generated_message_ex(text, require_thinking_closed,
+                                               content_out, reasoning_out, calls);
+}
+
 static bool parse_generated_message_ex_for_syntax(server_model_syntax syntax,
                                                   const char *text,
                                                   bool require_thinking_closed,
                                                   char **content_out,
                                                   char **reasoning_out,
                                                   tool_calls *calls) {
-    if (syntax == SERVER_MODEL_SYNTAX_GLM) {
-        return parse_glm_generated_message_ex(text, require_thinking_closed,
-                                              content_out, reasoning_out,
-                                              calls);
-    }
-    if (syntax == SERVER_MODEL_SYNTAX_QWEN) {
-        return parse_qwen_generated_message_ex(text, require_thinking_closed,
-                                               content_out, reasoning_out, calls, NULL);
-    }
-    return parse_deepseek_generated_message_ex(text, require_thinking_closed,
-                                               content_out, reasoning_out,
-                                               calls);
+    return parse_generated_with_schema(syntax, text, require_thinking_closed,
+                                       content_out, reasoning_out, calls, NULL);
 }
 
 static DS4_SERVER_MAYBE_UNUSED bool parse_generated_message_ex(
@@ -6892,15 +6945,8 @@ static bool parse_generated_message_for_response_for_syntax(server_model_syntax 
                                                             const tool_schema_orders *orders) {
     if (recovered_out) *recovered_out = false;
 
-    bool parsed_ok = syntax == SERVER_MODEL_SYNTAX_QWEN ?
-        parse_qwen_generated_message_ex(text, require_thinking_closed,
-                                         content_out, reasoning_out, calls, orders) :
-        parse_generated_message_ex_for_syntax(syntax,
-                                                           text ? text : "",
-                                                           require_thinking_closed,
-                                                           content_out,
-                                                           reasoning_out,
-                                                           calls);
+    bool parsed_ok = parse_generated_with_schema(syntax, text ? text : "", require_thinking_closed,
+                                                  content_out, reasoning_out, calls, orders);
     if (parsed_ok) return true;
 
     free(*content_out);
@@ -19610,6 +19656,61 @@ static void test_parse_glm_tool_call_message(void) {
     tool_calls_free(&calls);
 }
 
+static void test_glm_typed_arguments(void) {
+    tool_schema_orders orders = {0};
+    tool_schema_orders_add_json(&orders,
+        "{\"name\":\"report\",\"parameters\":{\"type\":\"object\",\"properties\":{"
+        "\"count\":{\"type\":\"integer\"},\"ok\":{\"type\":\"boolean\"},"
+        "\"path\":{\"type\":\"string\"},\"ratio\":{\"type\":\"number\"},"
+        "\"rows\":{\"type\":\"array\"},\"data\":{\"type\":\"object\"},"
+        "\"opt\":{\"type\":[\"null\",\"string\"]}}}}");
+    const char *text = "<tool_call>report"
+        "<arg_key>count</arg_key><arg_value>391</arg_value>"
+        "<arg_key>ok</arg_key><arg_value>false</arg_value>"
+        "<arg_key>path</arg_key><arg_value>391</arg_value>"
+        "<arg_key>ratio</arg_key><arg_value>-1.2e+2</arg_value>"
+        "<arg_key>rows</arg_key><arg_value>[1, 2]</arg_value>"
+        "<arg_key>opt</arg_key><arg_value>null</arg_value>"
+        "<arg_key>other</arg_key><arg_value>true</arg_value></tool_call>"
+        "<tool_call>report<arg_key>count</arg_key><arg_value>01</arg_value>"
+        "<arg_key>ratio</arg_key><arg_value>NaN</arg_value>"
+        "<arg_key>rows</arg_key><arg_value>[] trailing</arg_value></tool_call>"
+        "<tool_call>report<arg_key>rows</arg_key><arg_value>[01]</arg_value>"
+        "<arg_key>data</arg_key><arg_value>{\"x\":NaN}</arg_value></tool_call>"
+        "<tool_call>report<arg_key>data</arg_key>"
+        "<arg_value>{\"nested\": [0, -0.25e+2, {\"id\": \"01\", \"ok\": true}]}</arg_value></tool_call>";
+    char *content = NULL, *reasoning = NULL;
+    tool_calls calls = {0};
+    const char *finish = "stop";
+    TEST_ASSERT(parse_generated_message_for_response_for_syntax(
+        SERVER_MODEL_SYNTAX_GLM, text, true, true, false, &finish, NULL, 0,
+        &content, &reasoning, &calls, NULL, &orders));
+    TEST_ASSERT(calls.len == 4);
+    if (calls.len == 4) {
+        TEST_ASSERT(!strcmp(calls.v[0].arguments,
+            "{\"count\": 391, \"ok\": false, \"path\": \"391\", \"ratio\": -1.2e+2, "
+            "\"rows\": [1,2], \"opt\": \"null\", \"other\": \"true\"}"));
+        TEST_ASSERT(!strcmp(calls.v[1].arguments,
+            "{\"count\": \"01\", \"ratio\": \"NaN\", \"rows\": \"[] trailing\"}"));
+        TEST_ASSERT(!strcmp(calls.v[2].arguments,
+            "{\"rows\": \"[01]\", \"data\": \"{\\\"x\\\":NaN}\"}"));
+        TEST_ASSERT(!strcmp(calls.v[3].arguments,
+            "{\"data\": {\"nested\":[0,-0.25e+2,{\"id\":\"01\",\"ok\":true}]}}"));
+    }
+    const tool_schema_order *order = tool_schema_orders_find(&orders, "report");
+    const char *invalid[] = {
+        "[{\"x\":[-Infinity]}]", "[+3]", "[0xff]", "[1.]", "[.3]", "[2e-]",
+        "[\"line\nbreak\"]", "[{\"bad\tkey\":3}]", "[1,\v2]", "[\"\\x20\"]", "[1,]"
+    };
+    for (size_t i = 0; i < sizeof(invalid) / sizeof(*invalid); i++)
+        TEST_ASSERT(!glm_arg_is_json(order, "rows", invalid[i]));
+    TEST_ASSERT(glm_arg_is_json(order, "rows", "[\"\\u0041\", \"a\\nb\", null, -0, 1.2E-3]"));
+    free(content);
+    free(reasoning);
+    tool_calls_free(&calls);
+    tool_schema_orders_free(&orders);
+}
+
 static void test_dsml_parser_recovers_loose_nested_parameters(void) {
     const char *generated =
         "review done\n\n"
@@ -23355,6 +23456,7 @@ static void ds4_server_unit_tests_run(void) {
     test_streaming_holds_partial_utf8();
     test_parse_short_dsml_and_canonical_suffix();
     test_parse_glm_tool_call_message();
+    test_glm_typed_arguments();
     test_dsml_parser_recovers_loose_nested_parameters();
     test_dsml_repair_produces_parseable_calls();
     test_tool_parse_failure_returns_recoverable_finish();
