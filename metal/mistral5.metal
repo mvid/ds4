@@ -723,7 +723,73 @@ struct ds4_metal_args_m5_router {
     float    routed_scale;
 };
 
+#define M5_ROUTER_MAX_PARALLEL 1024u
+
+/* One threadgroup per token, for n_experts <= M5_ROUTER_MAX_PARALLEL. An
+ * expert's rank is the number of experts that beat it (higher score, or the
+ * same score and a smaller index), which is the order the serial insertion
+ * sort produces; the experts ranked below top_k fill the slots. */
 kernel void kernel_m5_moe_router(
+        constant ds4_metal_args_m5_router & args,
+        device const float *logits,  /* [T][NE] */
+        device const float *biases,  /* [NE] */
+        device int32_t     *top_idx, /* [T][K] */
+        device float       *top_w,   /* [T][K] */
+        uint tgpig [[threadgroup_position_in_grid]],
+        uint tid   [[thread_index_in_threadgroup]],
+        uint tg_sz [[threads_per_threadgroup]]) {
+    const uint t = tgpig;
+    if (t >= args.n_tokens) return;
+    const uint NE = args.n_experts;
+    const uint K = args.top_k;
+    device const float *lt = logits + (uint64_t)t * NE;
+
+    threadgroup float sc_sh[M5_ROUTER_MAX_PARALLEL];
+    threadgroup int   idx_sh[16];
+    threadgroup float ls_sh[16];
+
+    for (uint e = tid; e < NE; e += tg_sz) {
+        const float lv = lt[e];
+        sc_sh[e] = (args.bias_logit ? lv : m5_sigmoid(lv)) + biases[e];
+    }
+    /* A slot keeps -1 only when scores do not compare (NaN); the expert
+     * kernels skip negative indices. */
+    if (tid < K) {
+        idx_sh[tid] = -1;
+        ls_sh[tid] = -3.402823466e+38f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint e = tid; e < NE; e += tg_sz) {
+        const float s = sc_sh[e];
+        uint rank = 0u;
+        for (uint o = 0; o < NE; o++) {
+            const float so = sc_sh[o];
+            rank += (so > s || (so == s && o < e)) ? 1u : 0u;
+        }
+        if (rank < K) {
+            idx_sh[rank] = (int)e;
+            ls_sh[rank] = m5_logsigmoid(lt[e]);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid < K) {
+        float mx = -3.402823466e+38f;
+        for (uint k = 0; k < K; k++) {
+            if (ls_sh[k] > mx) mx = ls_sh[k];
+        }
+        float denom = 0.0f;
+        for (uint k = 0; k < K; k++) denom += exp(ls_sh[k] - mx);
+        const float mult = args.routed_scale / denom;
+        top_idx[(uint64_t)t * K + tid] = idx_sh[tid];
+        top_w[(uint64_t)t * K + tid] = exp(ls_sh[tid] - mx) * mult;
+    }
+}
+
+/* Serial top_k, one thread per token: the fallback for more experts than the
+ * parallel kernel holds in threadgroup memory. */
+kernel void kernel_m5_moe_router_serial(
         constant ds4_metal_args_m5_router & args,
         device const float *logits,  /* [T][NE] */
         device const float *biases,  /* [NE] */
@@ -971,6 +1037,52 @@ kernel void kernel_m5_moe_down_accum_mxfp4(
         acc = fma(float2(wk), y, acc);
     }
     if (tiisg == 0) {
+        const uint64_t out_off = (uint64_t)t * args.latent_dim + row0;
+        out[out_off] = acc.x;
+        if (has1) out[out_off + 1u] = acc.y;
+    }
+}
+
+/* The same sum for a few tokens, where the kernel above leaves most of the
+ * GPU idle behind its ten-expert loop.
+ * Grid: (ceil(latent_dim / 2), n_tokens, 1); threadsPerThreadgroup = (32, top_k, 1).
+ * One threadgroup per pair of output rows, one simdgroup per routed expert
+ * (top_k <= 16); lane 0 of simdgroup 0 adds the experts in slot order. */
+kernel void kernel_m5_moe_down_accum_mxfp4_split(
+        constant ds4_metal_args_m5_moe_down & args,
+        device const float   *h_in,    /* [T][K][FE] */
+        device const int32_t *top_idx, /* [T][K] */
+        device const float   *top_w,   /* [T][K] */
+        device const char    *w_dn,    /* [NE][LD][FE] */
+        device float         *out,     /* [T][LD] */
+        uint2  tgpig [[threadgroup_position_in_grid]],
+        ushort tiisg [[thread_index_in_simdgroup]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]]) {
+    const uint row0 = tgpig.x * 2u;
+    const uint t = tgpig.y;
+    const uint k = (uint)sgitg;
+    if (row0 >= args.latent_dim || t >= args.n_tokens) return;
+    const bool has1 = (row0 + 1u) < args.latent_dim;
+
+    threadgroup float2 part[16];
+    float2 y = float2(0.0f);
+    const int32_t ei = k < args.top_k ? top_idx[(uint64_t)t * args.top_k + k] : -1;
+    if (ei >= 0) {
+        const uint e = (uint)ei;
+        device const char  *wbase = w_dn + (uint64_t)e * args.exp_bytes + (uint64_t)row0 * args.row_bytes;
+        device const float *ht    = h_in + ((uint64_t)t * args.top_k + k) * args.ff_exp;
+        y = m5_mxfp4_dot2(wbase, wbase + args.row_bytes, has1, ht, args.ff_exp, tiisg);
+    }
+    if (tiisg == 0 && k < 16u) part[k] = y;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tiisg == 0 && k == 0u) {
+        /* The same fma chain as the kernel above: a token gets the same bits
+         * from either one. */
+        float2 acc = float2(0.0f);
+        for (uint i = 0; i < args.top_k; i++) {
+            if (top_idx[(uint64_t)t * args.top_k + i] < 0) continue;
+            acc = fma(float2(top_w[(uint64_t)t * args.top_k + i]), part[i], acc);
+        }
         const uint64_t out_off = (uint64_t)t * args.latent_dim + row0;
         out[out_off] = acc.x;
         if (has1) out[out_off + 1u] = acc.y;
