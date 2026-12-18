@@ -55044,8 +55044,6 @@ enum {
     M5_K_MOE_DOWN_MXFP4,
     M5_K_DENSE_GEMV,
     M5_K_TP_FILTER,
-    M5_K_VIS_ROTATE,
-    M5_K_VIS_ATTEND,
     M5_K_LAYERNORM_F16,
     M5_K_KV_STORE_F16,
     M5_K_DSA_SCORES_F16,
@@ -55054,6 +55052,8 @@ enum {
     M5_K_ATTN_PAIR_F16,
     M5_K_DSA_SCORES_ROWS4_F16,
     M5_K_DSA_SCORES_ROWS8_F16,
+    M5_K_VIS_ROTATE,
+    M5_K_VIS_ATTEND,
     M5_K_COUNT
 };
 
@@ -55089,8 +55089,6 @@ static const char *const m5_kernel_names[M5_K_COUNT] = {
     "kernel_m5_moe_down_accum_mxfp4",
     "kernel_m5_dense_gemv",
     "kernel_m5_tp_filter_experts",
-    "kernel_m5_vis_rotate",
-    "kernel_m5_vis_attend",
     "kernel_m5_layernorm_f16",
     "kernel_m5_kv_store_f16",
     "kernel_m5_dsa_scores_f16",
@@ -55099,6 +55097,8 @@ static const char *const m5_kernel_names[M5_K_COUNT] = {
     "kernel_m5_attn_pair_f16",
     "kernel_m5_dsa_scores_rows4_f16",
     "kernel_m5_dsa_scores_rows8_f16",
+    "kernel_m5_vis_rotate",
+    "kernel_m5_vis_attend",
 };
 
 static id<MTLComputePipelineState> g_m5_pipelines[M5_K_COUNT];
