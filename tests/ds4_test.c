@@ -5463,6 +5463,96 @@ static void test_metal_router_weights_batch_exact(void) {
 }
 #endif
 
+#if defined(__APPLE__)
+static int test_cmp_i64_desc(const void *a, const void *b) {
+    const int64_t x = *(const int64_t *)a, y = *(const int64_t *)b;
+    return x < y ? 1 : x > y ? -1 : 0;
+}
+
+/* Mistral 5 decode-sized DSA scoring and top-k. Integer queries and keys make
+ * every score exact, so the CPU can name the expected keys in order: winners
+ * by position, then the lowest-position ties. Repeated key patterns create
+ * many ties, half of them at zero. Cover one and two rows on the split path,
+ * one row below its threshold, and Nano's four indexer heads, with F32 and
+ * F16 keys. */
+static float test_m5_dsa_key(uint32_t j, uint32_t d) {
+    const uint32_t patterns = 61, p = (j * 2654435761u) % patterns;
+    return p < patterns / 2 ? 0.0f : (float)((p * 31u + d * 17u) % 5u) - 2.0f;
+}
+
+static void test_metal_m5_dsa_decode_exact(void) {
+    enum { ID = 128, K = 2048 };
+    const uint32_t cases[][4] = {{1, 20000, 8, 0}, {2, 20000, 8, 0}, {1, 9000, 8, 0}, {2, 70001, 8, 0},
+                                 {1, 20000, 4, 0}, {1, 20000, 8, 1}, {2, 70001, 8, 1}, {1, 20000, 4, 1}};
+    for (uint32_t c = 0; c < sizeof(cases) / sizeof(*cases); c++) {
+        const uint32_t T = cases[c][0], width = cases[c][1], IH = cases[c][2], pos0 = width - T;
+        const bool f16 = cases[c][3];
+        ds4_gpu_tensor *qi = ds4_gpu_tensor_alloc((uint64_t)T * IH * ID * sizeof(float));
+        ds4_gpu_tensor *wi = ds4_gpu_tensor_alloc((uint64_t)T * IH * sizeof(float));
+        ds4_gpu_tensor *keys = ds4_gpu_tensor_alloc((uint64_t)width * ID * sizeof(float));
+        ds4_gpu_tensor *scores = ds4_gpu_tensor_alloc((uint64_t)T * width * sizeof(float));
+        ds4_gpu_tensor *sel = ds4_gpu_tensor_alloc((uint64_t)T * K * sizeof(int32_t));
+        int64_t *exact = malloc((size_t)width * sizeof(int64_t));
+        int64_t *sorted = malloc((size_t)width * sizeof(int64_t));
+        int32_t *want = malloc(K * sizeof(int32_t));
+        TEST_ASSERT(qi && wi && keys && scores && sel && exact && sorted && want);
+        if (qi && wi && keys && scores && sel && exact && sorted && want) {
+            float *q = ds4_gpu_tensor_contents(qi), *w = ds4_gpu_tensor_contents(wi);
+            float *k = ds4_gpu_tensor_contents(keys);
+            for (uint32_t i = 0; i < T * IH * ID; i++) q[i] = (float)((i * 7u + c) % 5u) - 2.0f;
+            for (uint32_t i = 0; i < T * IH; i++) w[i] = (float)(1u + i % 3u);
+            for (uint32_t j = 0; j < width; j++) {
+                for (uint32_t d = 0; d < ID; d++) {
+                    if (f16) ((__fp16 *)k)[(uint64_t)j * ID + d] = (__fp16)test_m5_dsa_key(j, d);
+                    else k[(uint64_t)j * ID + d] = test_m5_dsa_key(j, d);
+                }
+            }
+            TEST_ASSERT(ds4_gpu_m5_dsa_select_tensor(sel, scores, qi, wi, keys, T, pos0, IH, ID, K, f16));
+            TEST_ASSERT(ds4_gpu_synchronize());
+            const float *got_score = ds4_gpu_tensor_contents(scores);
+            const int32_t *got = ds4_gpu_tensor_contents(sel);
+            uint32_t score_bad = 0, sel_bad = 0;
+            for (uint32_t t = 0; t < T; t++) {
+                const uint32_t n = pos0 + t + 1;
+                for (uint32_t j = 0; j < n; j++) {
+                    int64_t s = 0;
+                    for (uint32_t h = 0; h < IH; h++) {
+                        int64_t dot = 0;
+                        for (uint32_t d = 0; d < ID; d++)
+                            dot += (int64_t)q[(t * IH + h) * ID + d] * (int64_t)test_m5_dsa_key(j, d);
+                        s += (int64_t)w[t * IH + h] * (dot > 0 ? dot : 0);
+                    }
+                    exact[j] = sorted[j] = s;
+                    const float ref = (float)s / sqrtf((float)(IH * ID));
+                    score_bad += fabsf(got_score[(uint64_t)t * width + j] - ref) > 1e-6f * fmaxf(1.0f, ref);
+                }
+                qsort(sorted, n, sizeof(*sorted), test_cmp_i64_desc);
+                const int64_t threshold = sorted[K - 1];
+                uint32_t above = 0, ties = 0;
+                for (uint32_t j = 0; j < n; j++) above += exact[j] > threshold;
+                for (uint32_t j = 0, i = 0; j < n; j++) {
+                    if (exact[j] > threshold) want[i++] = (int32_t)j;
+                    else if (exact[j] == threshold && ties < K - above) want[above + ties++] = (int32_t)j;
+                }
+                sel_bad += memcmp(got + (uint64_t)t * K, want, K * sizeof(int32_t)) != 0;
+            }
+            if (score_bad || sel_bad)
+                fprintf(stderr, "ds4-test: M5 DSA decode rows=%u keys=%u heads=%u f16=%d score mismatches=%u selection mismatches=%u\n",
+                        T, width, IH, f16, score_bad, sel_bad);
+            TEST_ASSERT(score_bad == 0 && sel_bad == 0);
+        }
+        free(want);
+        free(sorted);
+        free(exact);
+        ds4_gpu_tensor_free(sel);
+        ds4_gpu_tensor_free(scores);
+        ds4_gpu_tensor_free(keys);
+        ds4_gpu_tensor_free(wi);
+        ds4_gpu_tensor_free(qi);
+    }
+}
+#endif
+
 static void test_metal_kernel_group(void) {
     test_metal_f16_matvec_fast_nr0_4();
     test_metal_f16_prefill_matmul();
@@ -5472,6 +5562,7 @@ static void test_metal_kernel_group(void) {
     test_dspark_cache_window_crop();
     test_metal_q8_0_decode_pair_exact();
 #if defined(__APPLE__)
+    test_metal_m5_dsa_decode_exact();
     test_metal_f16_compressor_pair_state_store_exact();
     test_metal_compressor_ape_add_exact();
     test_metal_compressor_ratio4_pack_exact();
