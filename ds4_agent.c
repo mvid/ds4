@@ -226,6 +226,7 @@ typedef struct {
     bool format_thinking;
     bool format_markdown;
     bool in_think;
+    bool think_block_open;
     bool color_open;
     bool use_color;
     bool last_output_newline;
@@ -369,6 +370,11 @@ typedef struct {
     char read_whole[8];
     char tool_path[512];
     bool code_param_active;
+    enum {
+        M5_VIZ_CALL, M5_VIZ_KEY, M5_VIZ_VALUE, M5_VIZ_STRING,
+        M5_VIZ_AFTER_VALUE, M5_VIZ_STOP
+    } mistral_state;
+    size_t mistral_pos;
 } agent_tool_visualizer;
 
 typedef struct {
@@ -2679,10 +2685,6 @@ static void renderer_write(agent_token_renderer *r, const char *s, size_t n) {
     else agent_publish(r->worker, s, n);
 }
 
-static void renderer_set_grey(agent_token_renderer *r) {
-    if (r->use_color) renderer_write(r, "\x1b[38;5;245m", 11);
-}
-
 static void renderer_reset_color(agent_token_renderer *r) {
     if (r->use_color) renderer_write(r, "\x1b[0m", 4);
     r->color_open = false;
@@ -2704,13 +2706,13 @@ static bool renderer_has_text_attrs(agent_token_renderer *r) {
 static void renderer_set_text_attrs(agent_token_renderer *r) {
     if (!r->use_color) return;
     if (r->in_think) {
-        renderer_set_grey(r);
-        return;
-    }
-    if (r->md_code_block) {
+        /* Use the reader's foreground and background, even after a redraw. */
+        renderer_write(r, "\x1b[0;3m", 6);
+    } else if (r->md_code_block) {
         renderer_write(r, "\x1b[38;5;75m", 10);
         return;
-    } else if (r->md_inline_code) {
+    }
+    if (r->md_inline_code) {
         renderer_write(r, "\x1b[36m", 5);
     }
     if (r->md_bold) renderer_write(r, "\x1b[1m", 4);
@@ -2723,6 +2725,16 @@ static void renderer_restore_text_attrs(agent_token_renderer *r) {
 }
 
 static void renderer_write_complete_char_raw(agent_token_renderer *r, const char *s, size_t n) {
+    /* Label a visible thought once, even on terminals without italics.
+     * Keep the full row available for code and terminal wrapping. */
+    if (r->in_think && r->use_color && !r->think_block_open) {
+        if (n == 1 && isspace((unsigned char)s[0])) return;
+        if (!r->last_output_newline) renderer_write(r, "\n", 1);
+        const char title[] = "\x1b[0;1mThinking\x1b[0m\n";
+        renderer_write(r, title, sizeof(title) - 1);
+        r->think_block_open = true;
+        r->color_open = false;
+    }
     bool styled = r->use_color && renderer_has_text_attrs(r);
     if (styled && !r->color_open) {
         renderer_set_text_attrs(r);
@@ -3545,6 +3557,7 @@ static void renderer_markdown_inline_flush(agent_token_renderer *r, bool format)
     size_t n = r->md_inline_len, delimiter = 0;
     if (!n) return;
     bool paired = format && renderer_markdown_inline_pair(r, &delimiter);
+    if (paired && r->color_open) renderer_reset_color(r);
     bool code = r->md_inline[0] == '`' && paired;
     r->md_inline_code = code;
     r->md_bold = paired && !code && delimiter == 2;
@@ -3713,7 +3726,7 @@ static void renderer_markdown_finish(agent_token_renderer *r) {
 static void renderer_write_char(agent_token_renderer *r, char c) {
     if (r->chatlog && !r->in_think) chatlog_byte(r->chatlog, "agent", (unsigned char)c);
     if (r->log_only) return;
-    if (!r->format_markdown || r->in_think) {
+    if (!r->format_markdown || (r->in_think && !r->use_color)) {
         renderer_markdown_emit_pending_literals(r);
         renderer_hint_end(r);
         renderer_write_char_raw(r, c);
@@ -3722,7 +3735,7 @@ static void renderer_write_char(agent_token_renderer *r, char c) {
     /* Recognize only the advertised hint marker at a prose line boundary.
      * Hold at most that short prefix; ordinary text still streams immediately.
      * Explicit quote lines continue the aside. No width-dependent repainting. */
-    if (r->use_color && !r->md_line_started && !r->md_code_block &&
+    if (r->use_color && !r->in_think && !r->md_line_started && !r->md_code_block &&
         !r->md_fence_info && !r->md_inline_len && !r->md_escape &&
         r->md_pending == AGENT_MD_PENDING_NONE) {
         const char *prefix = r->md_hint ? "> " : "> **Hint:**";
@@ -3756,7 +3769,27 @@ static void renderer_write_char(agent_token_renderer *r, char c) {
     renderer_markdown_feed(r, c);
 }
 
-/* Render assistant text while hiding <think> tags and dimming thinking text.
+/* Each side of a thinking tag owns its Markdown state. In particular,
+ * an unfinished fence or inline span must never swallow the reply. */
+static void renderer_begin_thinking(agent_token_renderer *r) {
+    renderer_markdown_finish(r);
+    renderer_flush_utf8(r);
+    if (r->color_open) renderer_reset_color(r);
+    r->in_think = true;
+}
+
+static void renderer_end_thinking(agent_token_renderer *r) {
+    renderer_markdown_finish(r);
+    renderer_flush_utf8(r);
+    r->in_think = false;
+    renderer_reset_color(r);
+    if (!r->last_output_newline) renderer_write(r, "\n", 1);
+    if (r->think_block_open || !r->use_color) renderer_write(r, "\n", 1);
+    r->think_block_open = false;
+    r->last_output_newline = true;
+}
+
+/* Render assistant text while hiding <think> tags and italicizing thoughts.
  * The function is also responsible for not prematurely emitting a partial
  * control tag split across model tokens. */
 static void renderer_process(agent_token_renderer *r, const char *text, size_t len, bool finish) {
@@ -3774,18 +3807,12 @@ static void renderer_process(agent_token_renderer *r, const char *text, size_t l
         const char *cur = buf + i;
         size_t rem = total - i;
         if (bytes_has_prefix(cur, rem, think_open)) {
-            renderer_hint_end(r);
-            r->in_think = true;
+            renderer_begin_thinking(r);
             i += strlen(think_open);
             continue;
         }
         if (bytes_has_prefix(cur, rem, think_close)) {
-            renderer_hint_end(r);
-            r->in_think = false;
-            renderer_reset_color(r);
-            if (!r->last_output_newline) renderer_write(r, "\n", 1);
-            renderer_write(r, "\n", 1);
-            r->last_output_newline = true;
+            renderer_end_thinking(r);
             i += strlen(think_close);
             continue;
         }
@@ -3816,7 +3843,8 @@ static void renderer_flush(agent_token_renderer *r) {
 
 static void renderer_finish(agent_token_renderer *r) {
     renderer_flush(r);
-    if (r->wrote_visible_output) {
+    if (r->think_block_open) renderer_end_thinking(r);
+    else if (r->wrote_visible_output) {
         if (!r->last_output_newline) renderer_write(r, "\n", 1);
         renderer_write(r, "\n", 1);
         r->last_output_newline = true;
@@ -3900,22 +3928,14 @@ static void agent_tool_viz_puts(agent_stream_renderer *sr, const char *s) {
 
 static void agent_tool_viz_start(agent_stream_renderer *sr) {
     agent_tool_visualizer *v = &sr->viz;
-    bool line_open = !sr->renderer->last_output_newline;
+    /* The marker was withheld by the detector. Everything on the current
+     * row belongs to the reply, including any pending inline Markdown. */
+    renderer_flush(sr->renderer);
     memset(v, 0, sizeof(*v));
     v->active = true;
     v->at_line_start = true;
     v->last_output_newline = true;
-    if (sr->replay) {
-        if (line_open) agent_tool_viz_puts(sr, "\n");
-    } else if (sr->renderer->use_color) {
-        /* The raw DSML start marker may arrive after ordinary text on the
-         * current row.  Clear that row only for the live terminal UI; plain
-         * stdout mode must never leak cursor-control escapes into pipes. */
-        agent_tool_viz_puts(sr, "\r\x1b[2K");
-    } else if (line_open) {
-        agent_tool_viz_puts(sr, "\n");
-    }
-    v->last_output_newline = true;
+    if (!sr->renderer->last_output_newline) agent_tool_viz_puts(sr, "\n");
 }
 
 static void agent_tool_viz_line_prefix(agent_stream_renderer *sr) {
@@ -4190,7 +4210,7 @@ static void agent_tool_viz_param_raw_byte(agent_stream_renderer *sr, char c) {
 
 static void agent_tool_viz_restore_param_color(agent_stream_renderer *sr) {
     agent_tool_visualizer *v = &sr->viz;
-    if (!v->active || !v->param_active || v->read_style) return;
+    if (!v->active || !v->param_active || v->read_style || v->code_param_active) return;
     renderer_color(sr->renderer, agent_tool_param_color(v->param_kind));
 }
 
@@ -4243,6 +4263,129 @@ static void agent_tool_viz_finish(agent_stream_renderer *sr, const char *status)
     }
     if (!v->last_output_newline) agent_tool_viz_puts(sr, "\n");
     v->active = false;
+}
+
+/* Do not interleave terminal attributes with a partial UTF-8 character.
+ * An unmatched high surrogate may need a look ahead into the next escape,
+ * so advance only by the bytes the shared JSON decoder consumed. */
+static void agent_mistral_preview_string(agent_stream_renderer *sr) {
+    agent_tool_visualizer *v = &sr->viz;
+    const agent_dsml_parser *p = sr->parser;
+    while (v->mistral_pos < p->raw_len) {
+        const char *s = p->raw + v->mistral_pos;
+        size_t left = p->raw_len - v->mistral_pos;
+        if (*s == '"') {
+            agent_tool_viz_param_end(sr);
+            v->mistral_pos++;
+            v->mistral_state = M5_VIZ_AFTER_VALUE;
+            return;
+        }
+        char bytes[4]; /* One Unicode scalar, at most four UTF-8 bytes. */
+        size_t len = renderer_utf8_need((unsigned char)*s);
+        if (*s == '\\') {
+            json_bytes b = {.data = bytes, .cap = sizeof(bytes)};
+            const char *end = s;
+            if (!json_string_escape(&end, &b)) {
+                if (left >= 12) v->mistral_state = M5_VIZ_STOP;
+                return;
+            }
+            len = (size_t)(end - s);
+            v->mistral_pos += len;
+            /* Leave terminal controls escaped, even if written as Unicode. */
+            if (!iscntrl((unsigned char)*bytes) || *bytes == '\n' || *bytes == '\t') {
+                s = bytes;
+                len = b.len;
+            }
+        } else {
+            if (left < len) return;
+            for (size_t i = 0; i < len; i++) {
+                if (iscntrl((unsigned char)s[i])) {
+                    v->mistral_state = M5_VIZ_STOP;
+                    return;
+                }
+            }
+            v->mistral_pos += len;
+        }
+        for (size_t i = 0; i < len; i++) agent_tool_viz_param_raw_byte(sr, s[i]);
+    }
+}
+
+/* Mistral commits all calls at EOS. Show the flat arguments in our tool
+ * schemas as they arrive, without touching the execution parser. Keep offsets
+ * into its growing buffer so even a long write is displayed in linear time. */
+static void agent_mistral_preview(agent_stream_renderer *sr, char c) {
+    agent_tool_visualizer *v = &sr->viz;
+    const agent_dsml_parser *p = sr->parser;
+    const char *s = p->raw + v->mistral_pos;
+
+    switch (v->mistral_state) {
+    case M5_VIZ_CALL: {
+        if (c != '{') return;
+        if (v->tool_announced) {
+            agent_tool_viz_finish(sr, NULL);
+            agent_tool_viz_start(sr);
+        }
+        const char *name;
+        size_t len;
+        size_t n = p->controls.len;
+        if (n < 2 || n % 2 || !json_mistral_header(&s, &name, &len, p->raw, p->controls.v + n - 2) ||
+            len >= sizeof(v->tool_name)) goto stop;
+        for (size_t i = 0; i < len; i++) if (iscntrl((unsigned char)name[i])) goto stop;
+        char tool[sizeof(v->tool_name)];
+        memcpy(tool, name, len);
+        tool[len] = '\0';
+        agent_tool_viz_tool(sr, tool);
+        v->mistral_state = M5_VIZ_KEY;
+        break;
+    }
+    case M5_VIZ_KEY: {
+        if (c == '}') {
+            v->mistral_state = M5_VIZ_CALL;
+            break;
+        }
+        if (c != ':') return;
+        char *key;
+        if (!json_string(&s, &key)) goto stop;
+        json_ws(&s);
+        bool valid = *s == ':' && *key && strlen(key) < sizeof(v->param_name);
+        for (char *k = key; *k; k++) if (iscntrl((unsigned char)*k)) valid = false;
+        if (valid) agent_tool_viz_param_begin(sr, key);
+        free(key);
+        if (!valid) goto stop;
+        v->mistral_state = M5_VIZ_VALUE;
+        break;
+    }
+    case M5_VIZ_VALUE: {
+        if (c == '"') {
+            v->mistral_state = M5_VIZ_STRING;
+            break;
+        }
+        /* The remaining tool parameters are numbers or booleans. */
+        if (c == '[' || c == '{') goto stop;
+        if (c != ',' && c != '}') return;
+        json_ws(&s);
+        const char *start = s;
+        if (!json_skip_value(&s)) goto stop;
+        while (start < s) agent_tool_viz_param_raw_byte(sr, *start++);
+        agent_tool_viz_param_end(sr);
+    }
+        /* fall through */
+    case M5_VIZ_AFTER_VALUE:
+        if (isspace((unsigned char)c)) return;
+        if (c != ',' && c != '}') goto stop;
+        v->mistral_state = c == ',' ? M5_VIZ_KEY : M5_VIZ_CALL;
+        break;
+    case M5_VIZ_STRING:
+        agent_mistral_preview_string(sr);
+        return;
+    case M5_VIZ_STOP:
+        return;
+    }
+    v->mistral_pos = p->raw_len;
+    return;
+stop:
+    /* Let the full parser report any error at the end of the turn. */
+    v->mistral_state = M5_VIZ_STOP;
 }
 
 static void agent_tool_viz_dump_invalid_dsml(agent_stream_renderer *sr) {
@@ -4352,7 +4495,9 @@ static void agent_stream_preflight_closed_param(agent_stream_renderer *sr) {
 static void agent_stream_feed_dsml_byte(agent_stream_renderer *sr, char c) {
     bool was_param = !sr->dsml_ignored && sr->viz.param_active;
     agent_dsml_feed(sr->parser, &c, 1);
-    if (!sr->dsml_ignored) {
+    if (!sr->dsml_ignored && sr->syntax == AGENT_TOOL_SYNTAX_MISTRAL5) {
+        if (sr->renderer->use_color) agent_mistral_preview(sr, c);
+    } else if (!sr->dsml_ignored) {
         agent_stream_tool_events(sr);
         if (was_param) agent_tool_viz_param_value_byte(sr, c);
         if (was_param && sr->parser->state != AGENT_DSML_PARAM_VALUE &&
@@ -4616,23 +4761,16 @@ static void agent_stream_text(agent_stream_renderer *sr, const char *text, size_
         size_t rem = total - i;
         if (!sr->dsml_active && bytes_has_prefix(cur, rem, think_open)) {
             agent_stream_flush_start_tail(sr);
-            renderer_hint_end(sr->renderer);
+            renderer_begin_thinking(sr->renderer);
             sr->post_think_gap = false;
             sr->in_think = true;
-            sr->renderer->in_think = true;
             i += strlen(think_open);
             continue;
         }
         if (!sr->dsml_active && bytes_has_prefix(cur, rem, think_close)) {
             agent_stream_flush_start_tail(sr);
-            renderer_hint_end(sr->renderer);
             sr->in_think = false;
-            sr->renderer->in_think = false;
-            renderer_reset_color(sr->renderer);
-            if (!sr->renderer->last_output_newline)
-                renderer_write(sr->renderer, "\n", 1);
-            renderer_write(sr->renderer, "\n", 1);
-            sr->renderer->last_output_newline = true;
+            renderer_end_thinking(sr->renderer);
             sr->post_think_gap = true;
             i += strlen(think_close);
             continue;
@@ -6314,14 +6452,14 @@ static void agent_history_render_assistant(agent_worker *w, agent_chatlog *log,
                                      AGENT_HISTORY_ASSISTANT_MAX_LINES,
                                      AGENT_HISTORY_ASSISTANT_MAX_BYTES,
                                      &line_truncated);
-        if (use_color) agent_publish(w, "\x1b[90m", 5);
+        if (use_color) agent_publish(w, "\x1b[0;3m", 6);
         agent_publish(w,
                       "\n... earlier assistant history truncated; showing tail ...\n",
                       strlen("\n... earlier assistant history truncated; showing tail ...\n"));
+        if (use_color) agent_publish(w, "\x1b[0m", 4);
         (void)rendered_truncated;
         agent_publish(w, tail_start, (size_t)(tail_text + tail_len - tail_start));
         if (tail_len && tail_text[tail_len - 1] != '\n') agent_publish(w, "\n", 1);
-        if (use_color) agent_publish(w, "\x1b[0m", 4);
         free(tail_text);
     }
 }
@@ -10345,7 +10483,7 @@ static bool agent_worker_compact_transcript(agent_worker *w, const char *reason,
     const bool interactive = !w->cfg->non_interactive;
     if (!interactive) fprintf(stderr, "ds4-agent: compacting context\n");
     if (interactive) agent_publishf(w,
-        "\n\x1b[1;95mCOMPACTING\x1b[0m %s: summarizing durable task state\n\x1b[38;5;245m",
+        "\n\x1b[1;95mCOMPACTING\x1b[0m %s: summarizing durable task state\n",
         reason && reason[0] ? reason : "context");
 
     char *prompt_text = agent_compact_make_prompt(reason);

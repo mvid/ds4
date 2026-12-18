@@ -72,6 +72,43 @@ static bool json_u16(const char **p, uint32_t *out) {
     return true;
 }
 
+/* Decode one escape, starting at its backslash. A streaming reader can
+ * retry from the same byte when the rest of a surrogate pair arrives. */
+static bool json_string_escape(const char **p, json_bytes *b) {
+    if (!(*p)[1]) return false;
+    char c = (*p)[1];
+    if (c == 'u') {
+        uint32_t cp = 0, lo = 0;
+        /* Neither tool APIs nor request strings can represent embedded NUL. */
+        if (!json_u16(p, &cp) || !cp) return false;
+        if (cp >= 0xd800 && cp <= 0xdbff) {
+            const char *low = *p;
+            if (!*low || (*low == '\\' && !low[1])) return false;
+            if (*low == '\\' && low[1] == 'u') {
+                if (!json_u16(p, &lo)) return false;
+                if (lo >= 0xdc00 && lo <= 0xdfff)
+                    cp = 0x10000u + ((cp - 0xd800u) << 10) + (lo - 0xdc00u);
+                else
+                    *p = low;
+            }
+        }
+        json_utf8_put(b, cp);
+        return true;
+    }
+    switch (c) {
+    case '"': case '\\': case '/': break;
+    case 'b': c = '\b'; break;
+    case 'f': c = '\f'; break;
+    case 'n': c = '\n'; break;
+    case 'r': c = '\r'; break;
+    case 't': c = '\t'; break;
+    default: return false;
+    }
+    json_byte(b, c);
+    *p += 2;
+    return true;
+}
+
 static bool json_string(const char **p, char **out) {
     /* Always define *out. Every failure path below returns false without
      * producing a string, and several callers reparse in place with
@@ -85,42 +122,9 @@ static bool json_string(const char **p, char **out) {
     (*p)++;
     json_bytes b = {0};
     while (**p && **p != '"') {
-        unsigned char c = (unsigned char)*(*p)++;
-        if (c < 0x20) goto fail;
-        if (c != '\\') {
-            json_byte(&b, (char)c);
-            continue;
-        }
-        c = (unsigned char)*(*p)++;
-        switch (c) {
-        case '"': json_byte(&b, '"'); break;
-        case '\\': json_byte(&b, '\\'); break;
-        case '/': json_byte(&b, '/'); break;
-        case 'b': json_byte(&b, '\b'); break;
-        case 'f': json_byte(&b, '\f'); break;
-        case 'n': json_byte(&b, '\n'); break;
-        case 'r': json_byte(&b, '\r'); break;
-        case 't': json_byte(&b, '\t'); break;
-        case 'u': {
-            *p -= 2;
-            uint32_t cp = 0, lo = 0;
-            /* Neither tool APIs nor request strings can represent embedded NUL. */
-            if (!json_u16(p, &cp) || !cp) goto fail;
-            if (cp >= 0xd800 && cp <= 0xdbff) {
-                const char *low_start = *p;
-                if (json_u16(p, &lo) && lo >= 0xdc00 && lo <= 0xdfff) {
-                    cp = 0x10000u + ((cp - 0xd800u) << 10) + (lo - 0xdc00u);
-                } else {
-                    *p = low_start;
-                    cp = 0xfffd;
-                }
-            }
-            json_utf8_put(&b, cp);
-            break;
-        }
-        default:
-            goto fail;
-        }
+        if ((unsigned char)**p < 0x20) goto fail;
+        if (**p != '\\') json_byte(&b, *(*p)++);
+        else if (!json_string_escape(p, &b)) goto fail;
     }
     if (**p != '"') goto fail;
     (*p)++;
@@ -248,21 +252,31 @@ static void mistral_mark(mistral_offsets *marks, size_t pos) {
 /* Tekken v15 emits one or more adjacent calls, terminated by EOS.
  * Consuming a complete JSON value keeps delimiters in string arguments
  * (including source code containing another [TOOL_CALLS]) literal. */
-static bool json_mistral_call(const char **p, char **name, char **args,
-                              const char *base, const mistral_offsets *controls, size_t call) {
+static bool json_mistral_header(const char **p, const char **name, size_t *len,
+                                const char *base, const size_t *marks) {
     json_ws(p);
-    if (2 * call + 1 >= controls->len ||
-        controls->v[2 * call] != (size_t)(*p - base)) return false;
+    if (marks[0] != (size_t)(*p - base)) return false;
     if (!json_lit(p, "[TOOL_CALLS]")) return false;
     json_ws(p);
     const char *start = *p;
     while (**p && **p != '[' && !isspace((unsigned char)**p)) (*p)++;
     size_t n = (size_t)(*p - start);
     json_ws(p);
-    if (controls->v[2 * call + 1] != (size_t)(*p - base)) return false;
+    if (marks[1] != (size_t)(*p - base)) return false;
     if (!n || !json_lit(p, "[ARGS]")) return false;
     json_ws(p);
-    if (**p != '{' || !json_raw_value(p, args)) return false;
+    *name = start;
+    *len = n;
+    return **p == '{';
+}
+
+static bool json_mistral_call(const char **p, char **name, char **args,
+                              const char *base, const mistral_offsets *controls, size_t call) {
+    const char *start;
+    size_t n;
+    if (2 * call + 1 >= controls->len ||
+        !json_mistral_header(p, &start, &n, base, controls->v + 2 * call) ||
+        !json_raw_value(p, args)) return false;
     *name = xmalloc(n + 1);
     memcpy(*name, start, n);
     (*name)[n] = 0;
