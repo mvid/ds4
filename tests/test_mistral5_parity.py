@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import array
 import base64
+import io
 import json
 import math
 import os
@@ -156,6 +157,66 @@ def write_safetensors(path: str, tensors: dict[str, tuple[list[int], array.array
         fp.write(hdr_bytes)
         for c in chunks:
             fp.write(c)
+
+
+def test_packed_expert_batches(tmp: str) -> None:
+    src = os.path.join(tmp, "packed_shards")
+    os.mkdir(src)
+    shape = (256, 1, 17)
+    codes = bytes((i + i // 128) & 255 for i in range(17 * 128))
+    scales = bytes(118 + i % 10 for i in range(17 * 8))
+    weights, factors = {}, {}
+    for e in range(17):
+        key = f"layers.0.experts.{e}.w1.weight"
+        weights[key] = ("I8" if e % 2 else "U8", [1, 128], codes[e * 128:(e + 1) * 128])
+        factors[key + "_scale"] = ("U8", [1, 8], scales[e * 8:(e + 1) * 8])
+    code_path = os.path.join(src, "codes.safetensors")
+    scale_path = os.path.join(src, "scales.safetensors")
+    write_safetensors(code_path, weights)
+    write_safetensors(scale_path, factors)
+    ql = m5c.QuantsLib()
+    store = m5c.SafetensorsStore(src)
+    try:
+        for qt in (m5c.QTYPE_MXFP4, m5c.QTYPE_Q8_0, m5c.QTYPE_F32, m5c.QTYPE_Q2_K):
+            expected = ql.repack_mxfp4_raw_mt(codes, scales, shape, qt, n_threads=1)
+            out = io.BytesIO()
+            size = m5c._write_packed_experts(out, store, ql, "layers.0", "w1", shape, qt, 2)
+            assert size == len(expected) and out.getvalue() == expected, qt
+
+        # The calibrated path runs one worker per expert. Compare it to a single matrix.
+        qt = m5c.QTYPE_Q2_K
+        pc = array.array("f", [1.0, -0.5, 0.25, 0.0] * 256).tobytes()
+        values = ql.repack_mxfp4_raw_mt(codes, scales, shape, m5c.QTYPE_F32, 1)
+        encoded = ql.encode_raw_mt(values, "F32", shape, qt, 1)
+        expected = ql.refine_expert(values, (256, 17), qt, encoded, pc)
+        assert expected != encoded
+        out = io.BytesIO()
+        m5c._write_packed_experts(out, store, ql, "layers.0", "w1", shape, qt, 2, pc)
+        assert out.getvalue() == expected
+    finally:
+        store.close()
+
+    def reject(key, reason):
+        store = m5c.SafetensorsStore(src)
+        try:
+            m5c._write_packed_experts(io.BytesIO(), store, ql, "layers.0", "w1", shape, m5c.QTYPE_MXFP4, 2)
+        except ValueError as exc:
+            assert key in str(exc) and reason in str(exc), exc
+        else:
+            raise AssertionError(f"accepted invalid {key}")
+        finally:
+            store.close()
+
+    # A short final read must not reuse a scale from the previous batch.
+    os.truncate(scale_path, os.path.getsize(scale_path) - 1)
+    reject("experts.16.w1.weight_scale", "short read")
+    write_safetensors(scale_path, factors)
+
+    # Equal total bytes can hide a bad boundary between individual experts.
+    weights["layers.0.experts.0.w1.weight"] = ("U8", [1, 128], codes[:127])
+    weights["layers.0.experts.1.w1.weight"] = ("I8", [1, 128], codes[127:256])
+    write_safetensors(code_path, weights)
+    reject("experts.0.w1.weight", "invalid data offsets")
 
 
 def test_calibrated_codes() -> None:
@@ -946,14 +1007,16 @@ def test_server_and_snapshot_roundtrip(tmp: str) -> None:
     gpu_flag = detect_gpu_flag()
     backend_flag = gpu_flag if gpu_flag else "--cpu"
 
-    def run_server_once(extra_flags: list[str]) -> tuple[dict, str, str]:
+    def run_server_once(extra_flags: list[str]) -> tuple[dict, str, str, dict]:
         port = _free_port()
         cmd = [
             DS4_SERVER_BIN, backend_flag, "-m", gguf,
             "--host", "127.0.0.1", "--port", str(port),
             "--ctx", "128", "--kv-disk-dir", kv_dir,
             "--kv-cache-min-tokens", "1",
-            "--kv-cache-continued-interval-tokens", "1",
+            "--prefill-chunk", "8",
+            "--kv-cache-cold-max-tokens", "32",
+            "--kv-cache-continued-interval-tokens", "8",
             "--kv-cache-boundary-trim-tokens", "0",
             "--kv-cache-boundary-align-tokens", "1",
             *extra_flags,
@@ -973,6 +1036,21 @@ def test_server_and_snapshot_roundtrip(tmp: str) -> None:
                 except Exception:
                     time.sleep(0.1)
             assert models is not None, "ds4-server did not become ready"
+            # Only continued snapshots cover this prompt. A live reply is too long to reuse.
+            body = {
+                "model": "mistral-5-mini-chat",
+                "messages": [{"role": "user", "content": "x" * 40}],
+                "max_tokens": 6,
+                "temperature": 0.0,
+            }
+            url = f"{base}/v1/chat/completions"
+            first = _http_json(url, body)
+            replay = _http_json(url, body)
+            usage = replay["usage"]
+            tokens = first["usage"]["prompt_tokens"]
+            assert tokens > 32 and tokens % 8 and usage["prompt_tokens"] == tokens, usage
+            assert usage["prompt_tokens_details"]["cached_tokens"] == tokens // 8 * 8, usage
+            assert replay["choices"] == first["choices"], (first, replay)
             r1 = _http_json(f"{base}/v1/chat/completions", {
                 "model": "mistral-5-mini-chat",
                 "messages": [{"role": "user", "content": "Hello Mistral"}],
@@ -991,7 +1069,7 @@ def test_server_and_snapshot_roundtrip(tmp: str) -> None:
                 "temperature": 0.0,
             })
             c2 = r2["choices"][0]["message"]["content"]
-            return models, c1, c2
+            return models, c1, c2, first
         finally:
             proc.terminate()
             try:
@@ -1000,7 +1078,8 @@ def test_server_and_snapshot_roundtrip(tmp: str) -> None:
                 proc.kill()
                 proc.wait()
 
-    models, c1_a, c2_a = run_server_once([])
+    models, c1_a, c2_a, cold = run_server_once([])
+    assert cold["usage"]["prompt_tokens_details"]["cached_tokens"] == 0, cold
     ids = [m["id"] for m in models["data"]]
     assert "mistral-5-mini" in ids and "mistral-5-mini-chat" in ids and "mistral-5-mini-reasoner" in ids, f"unexpected models: {ids}"
     kv_files = [f for f in os.listdir(kv_dir) if f.endswith(".ds4kv") or f.endswith(".kv") or not f.startswith(".")]
@@ -1008,9 +1087,100 @@ def test_server_and_snapshot_roundtrip(tmp: str) -> None:
 
     # Restart server pointing at the same --kv-disk-dir (with --ssd-streaming when on GPU!)
     extra = ["--ssd-streaming", "--ssd-streaming-cache-experts", "8"] if gpu_flag else []
-    _, c1_b, c2_b = run_server_once(extra)
+    _, c1_b, c2_b, warm = run_server_once(extra)
+    assert warm["usage"]["prompt_tokens_details"]["cached_tokens"] == cold["usage"]["prompt_tokens"] // 8 * 8, warm
+    assert warm["choices"] == cold["choices"], (cold, warm)
     assert c1_a == c1_b and c2_a == c2_b, f"snapshot roundtrip mismatch: ({c1_a!r}, {c2_a!r}) != ({c1_b!r}, {c2_b!r})"
     print(f"[PASS] server_and_snapshot_roundtrip ({backend_flag}): models={ids}, snapshots={len(kv_files)}, exact_restore=True")
+
+
+def test_mistral5_visible_eos(tmp: str) -> None:
+    """Visible checkpoints stop just before </s>, including on disk."""
+    if not os.path.exists(DS4_SERVER_BIN):
+        print("[SKIP] mistral5_visible_eos (ds4-server not built)")
+        return
+
+    # [/INST] -> A -> EOS, [THINK] -> P -> [/THINK] -> A -> EOS.
+    gguf = os.path.join(tmp, "visible.gguf")
+    cfg = m5c.mini_config()
+    tensors = m5c.make_synthetic_weights(cfg)
+    dim = cfg["dim"]
+    for _, arr, _ in tensors.values():
+        arr[:] = array.array("f", [0.0]) * len(arr)
+    tensors["output_norm.weight"][1][:] = array.array("f", [1.0]) * dim
+    for i, (src, dst) in enumerate(((4, 129), (34, 144), (144, 35), (35, 129), (129, 2))):
+        tensors["token_embd.weight"][1][src * dim + i] = 1.0
+        tensors["output.weight"][1][dst * dim + i] = 2.0
+    w = m5c.GGUFWriter()
+    m5c.write_mistral5_metadata(w, cfg, *m5c.build_synthetic_tekken_tokens(cfg["vocab_size"]))
+    for name, (shape, arr, _) in tensors.items():
+        w.add_tensor(name, shape, m5c.QTYPE_F32, arr.tobytes())
+    w.write(gguf)
+
+    port = _free_port()
+    trace = os.path.join(tmp, "visible.trace")
+    base = f"http://127.0.0.1:{port}/v1"
+    cmd = [DS4_SERVER_BIN, "--cpu", "-m", gguf, "--ctx", "256", "--trace", trace,
+           "--host", "127.0.0.1", "--port", str(port), "--kv-disk-dir", os.path.join(tmp, "visible-kv"),
+           "--kv-cache-min-tokens", "1", "--kv-cache-boundary-trim-tokens", "0",
+           "--kv-cache-boundary-align-tokens", "1"]
+    env = dict(os.environ, DS4_LOCK_FILE=os.path.join(tmp, "visible.lock"))
+    with tempfile.TemporaryFile(mode="w+") as log:
+        proc = subprocess.Popen(cmd, stdout=log, stderr=log, env=env)
+        try:
+            for _ in range(100):
+                if proc.poll() is not None:
+                    log.seek(0)
+                    raise RuntimeError(log.read())
+                try:
+                    _http_json(base + "/models")
+                    break
+                except OSError:
+                    time.sleep(0.1)
+            else:
+                raise RuntimeError("ds4-server did not become ready")
+            # Interleave two conversations to force eviction. Each resumes
+            # from disk, then continues on the same live checkpoint.
+            previous = {}
+            history = [
+                {"role": "user", "content": "Q"},
+                {"role": "assistant", "content": "A"},
+                {"role": "user", "content": "Z"},
+                {"role": "assistant", "content": "A"},
+                {"role": "user", "content": "Y"},
+            ]
+            for chat, n in [(False, 1), (True, 1), (False, 3), (False, 5), (True, 3), (True, 5)]:
+                if chat:
+                    r = _http_json(base + "/chat/completions", {
+                        "model": "mistral-5-mini", "messages": history[:n], "think": True,
+                        "reasoning_effort": "low", "temperature": 0.0, "max_tokens": 8})
+                    msg = r["choices"][0]["message"]
+                    assert msg["content"] == "A" and msg["reasoning_content"] == "P", msg
+                else:
+                    r = _http_json(base + "/responses", {
+                        "model": "mistral-5-mini-chat", "input": history[:n],
+                        "reasoning": {"effort": "none"}, "temperature": 0.0, "max_output_tokens": 8})
+                    assert r["output"][0]["content"][0]["text"] == "A", r
+                usage = r["usage"]
+                key = "prompt_tokens" if chat else "input_tokens"
+                if n > 1:
+                    # Reuse the whole sampled turn (including hidden P), then
+                    # append </s>[INST]Z[/INST] (or Y) and, for Chat, [THINK].
+                    cached = usage[key + "_details"]["cached_tokens"]
+                    assert cached == previous[chat], (chat, n, usage)
+                    assert usage[key] - cached == (5 if chat else 4), (chat, n, usage)
+                previous[chat] = usage["total_tokens"]
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+    with open(trace) as fp:
+        sources = re.findall(r"^cache_source: (.+)$", fp.read(), re.MULTILINE)
+    assert sources[2:] == ["disk-text", "responses-visible", "disk-text", "thinking-visible"], sources
+    print("[PASS] mistral5_visible_eos (disk and live)")
 
 
 def test_mtp_speculative_parity(tmp: str) -> None:
@@ -1075,6 +1245,170 @@ def test_mtp_speculative_parity(tmp: str) -> None:
                 assert plain.stdout == mtp.stdout, f"{label} split attention MTP mismatch"
                 assert b"Mistral 5 MTP stats: cycles=" in mtp.stderr
         print(f"[PASS] mtp_speculative_parity ({label}): CPU==CPU+MTP, GPU==GPU+MTP, SSD==SSD+MTP ({len(p_cpu.stdout.strip())} bytes)")
+
+
+def _write_forced_mtp_gguf(path: str, target: int, draft: int) -> None:
+    """Write a Mini whose output is fixed: 'A' (129) after [/INST], then
+    `target` from the trunk while the MTP head drafts `draft`."""
+    cfg = m5c.mini_config(with_mtp=True)
+    tensors = m5c.make_synthetic_weights(cfg)
+    dim = cfg["dim"]
+
+    def weight(name: str) -> array.array:
+        return tensors[name + ".weight"][1]
+
+    for _, arr, _ in tensors.values():
+        arr[:] = array.array("f", [0.0]) * len(arr)
+    for name in ("output_norm", "mtp.enorm", "mtp.shared_head_norm"):
+        weight(name)[:] = array.array("f", [1.0]) * dim
+    weight("token_embd")[4 * dim] = 1.0          # [/INST] -> direction 0
+    weight("token_embd")[129 * dim + 1] = 1.0    # 'A'     -> direction 1
+    weight("mtp.eh_proj")[2 * (2 * dim) + 1] = 1.0  # MTP: direction 1 -> 2
+    for direction, tok in enumerate((129, target, draft)):
+        weight("output")[tok * dim + direction] = 2.0
+
+    tokens, num_special = m5c.build_synthetic_tekken_tokens(cfg["vocab_size"], 64)
+    w = m5c.GGUFWriter()
+    m5c.write_mistral5_metadata(w, cfg, tokens, num_special)
+    for name, (shape, arr, _) in tensors.items():
+        w.add_tensor(name, shape, m5c.QTYPE_F32, arr.tobytes())
+    w.write(path)
+
+
+def test_mtp_drafted_stop_token(tmp: str) -> None:
+    """A stop token drafted by the MTP head must not be evaluated: ds4-server
+    would rewind to the token before it, and a Mistral 5 session cannot step
+    back, so the whole prompt would be prefilled again."""
+    if not os.path.exists(DS4_SERVER_BIN):
+        print("[SKIP] mtp_drafted_stop_token (ds4-server not built)")
+        return
+
+    eos, tok_b = 2, 130
+    cases = (
+        # label, trunk target, MTP draft, content, finish reason, completion tokens
+        ("accepted_stop", eos, eos, "A", "stop", 1),
+        ("rejected_stop", tok_b, eos, "AB", "length", 2),
+        ("accepted_pair", tok_b, tok_b, "AB", "length", 2),
+    )
+    gpu_flag = detect_gpu_flag()
+    backends = ["--cpu"] + ([gpu_flag] if gpu_flag else [])
+
+    for label, target, draft, want_text, want_finish, want_tokens in cases:
+        gguf = os.path.join(tmp, f"m5_mtp_forced_{label}.gguf")
+        _write_forced_mtp_gguf(gguf, target, draft)
+        for backend in backends:
+            port = _free_port()
+            trace = os.path.join(tmp, f"m5_mtp_forced_{label}_{backend.strip('-')}.trace")
+            env = os.environ.copy()
+            env["DS4_LOCK_FILE"] = os.path.join(tmp, f"ds4_srv_{port}.lock")
+            proc = subprocess.Popen(
+                [DS4_SERVER_BIN, backend, "-m", gguf, "--host", "127.0.0.1", "--port", str(port),
+                 "--ctx", "128", "--mtp-timing", "--trace", trace],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, text=True)
+            try:
+                base = f"http://127.0.0.1:{port}"
+                ready = False
+                for _ in range(100):
+                    if proc.poll() is not None:
+                        raise RuntimeError(f"ds4-server exited early ({proc.returncode}):\n{proc.stderr.read()}")
+                    try:
+                        _http_json(f"{base}/v1/models")
+                        ready = True
+                        break
+                    except Exception:
+                        time.sleep(0.1)
+                assert ready, "ds4-server did not become ready"
+                r = _http_json(f"{base}/v1/chat/completions", {
+                    "model": "mistral-5-mini-chat",
+                    "messages": [{"role": "user", "content": "Hello Mistral"}],
+                    "think": False,
+                    "temperature": 0.0,
+                    "max_tokens": 2,
+                })
+            finally:
+                proc.terminate()
+                try:
+                    _, stderr = proc.communicate(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    _, stderr = proc.communicate()
+
+            choice = r["choices"][0]
+            got = (choice["message"]["content"], choice["finish_reason"], r["usage"]["completion_tokens"])
+            assert got == (want_text, want_finish, want_tokens), f"{label} {backend}: {got!r}"
+            with open(trace, encoding="utf-8", errors="replace") as f:
+                trace_text = f.read()
+            assert "speculative boundary rewind" not in trace_text, \
+                f"{label} {backend}: the server rewound a Mistral 5 session after an MTP cycle"
+            if label == "accepted_pair":
+                # Without this the cases above would also pass with MTP off.
+                assert "Mistral 5 MTP stats: cycles=1 accepted=1" in stderr, \
+                    f"{label} {backend}: MTP did not accept the drafted pair:\n{stderr}"
+        print(f"[PASS] mtp_drafted_stop_token ({label}): {', '.join(backends)}, no rewind")
+
+
+def test_mtp_ignore_eos_parity(tmp: str) -> None:
+    """Greedy GPU decoding with MTP keeps only the winning token on the host.
+    A request that filters the stop token must read the logits back, or it
+    chooses every token from an old distribution."""
+    gpu_flag = detect_gpu_flag()
+    if not gpu_flag or not os.path.exists(DS4_SERVER_BIN):
+        print("[SKIP] mtp_ignore_eos_parity (needs a GPU backend and ds4-server)")
+        return
+
+    gguf = os.path.join(tmp, "m5_mtp_f32_dsa.gguf")
+    if not os.path.exists(gguf):
+        run([sys.executable, CONVERTER, "--synthetic-mini", "--out", gguf, "--quant", "f32",
+             "--bias-space", "logit", "--with-dsa", "--with-mtp"])
+
+    def ask(extra_flags: list[str]) -> tuple[tuple[str, str, int], str]:
+        port = _free_port()
+        env = os.environ.copy()
+        env["DS4_LOCK_FILE"] = os.path.join(tmp, f"ds4_srv_{port}.lock")
+        with tempfile.TemporaryFile(mode="w+") as log:
+            proc = subprocess.Popen(
+                [DS4_SERVER_BIN, gpu_flag, "-m", gguf, "--host", "127.0.0.1", "--port", str(port),
+                 "--ctx", "128", *extra_flags],
+                stdout=log, stderr=log, env=env)
+            try:
+                base = f"http://127.0.0.1:{port}"
+                for _ in range(100):
+                    if proc.poll() is not None:
+                        log.seek(0)
+                        raise RuntimeError(f"ds4-server exited early ({proc.returncode}):\n{log.read()}")
+                    try:
+                        _http_json(f"{base}/v1/models")
+                        break
+                    except OSError:
+                        time.sleep(0.1)
+                else:
+                    raise RuntimeError("ds4-server did not become ready")
+                r = _http_json(f"{base}/v1/chat/completions", {
+                    "model": "mistral-5-mini-chat",
+                    "messages": [{"role": "user", "content": "Hello Mistral"}],
+                    "think": False,
+                    "temperature": 0.0,
+                    "max_tokens": 6,
+                    "ignore_eos": True,
+                })
+            finally:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+                log.seek(0)
+                output = log.read()
+        choice = r["choices"][0]
+        return (choice["message"]["content"], choice["finish_reason"], r["usage"]["completion_tokens"]), output
+
+    plain, _ = ask([])
+    with_mtp, mtp_output = ask(["--mtp-timing"])
+    assert plain[1:] == ("length", 6), f"unexpected reference: {plain!r}"
+    assert "Mistral 5 MTP stats: cycles=" in mtp_output, f"MTP did not run:\n{mtp_output}"
+    assert with_mtp == plain, f"{gpu_flag} MTP with ignore_eos: {with_mtp!r} != {plain!r}"
+    print(f"[PASS] mtp_ignore_eos_parity ({gpu_flag}): GPU+MTP==GPU with ignore_eos ({plain[2]} tokens)")
 
 
 def _write_rgb_png(path: str, width: int, height: int, pattern: str) -> None:
@@ -1293,12 +1627,14 @@ def test_tensor_parallel_parity(tmp: str) -> None:
 
 def main() -> None:
     with tempfile.TemporaryDirectory(prefix="ds4_m5_test_") as tmp:
+        test_mistral5_visible_eos(tmp)
         seq8 = [1, 65, 66, 67, 68, 69, 70, 71]
         run_parity_case(tmp, "f32_score_dense", "f32", None, "score", False, seq8, 1e-5, 0.999999, True)
         run_parity_case(tmp, "f32_logit_dsa", "f32", None, "logit", True, seq8, 1e-5, 0.999999, True)
         run_parity_case(tmp, "bf16_score", "bf16", None, "score", False, seq8, None, 0.995, False)
         run_parity_case(tmp, "q8_0_logit_dsa", "q8_0", None, "logit", True, seq8, None, 0.92, False)
         run_parity_case(tmp, "q8_0_mxfp4_exps", "q8_0", "mxfp4", "score", False, seq8, None, 0.90, False)
+        test_packed_expert_batches(tmp)
         test_calibrated_codes()
         test_real_checkpoint_converter(tmp)
         test_tekken_pieces(tmp)
@@ -1308,6 +1644,8 @@ def main() -> None:
         test_ssd_read_ahead(tmp)
         test_server_and_snapshot_roundtrip(tmp)
         test_mtp_speculative_parity(tmp)
+        test_mtp_drafted_stop_token(tmp)
+        test_mtp_ignore_eos_parity(tmp)
         test_vision_multimodal_parity(tmp)
         test_tensor_parallel_parity(tmp)
     print("ALL MISTRAL 5 PARITY TESTS PASSED!")

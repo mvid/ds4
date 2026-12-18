@@ -231,17 +231,35 @@ static bool json_raw_value(const char **p, char **out) {
     return true;
 }
 
+/* Byte offsets survive reallocations of the generated text buffer. */
+typedef struct {
+    size_t *v;
+    size_t len, cap;
+} mistral_offsets;
+
+static void mistral_mark(mistral_offsets *marks, size_t pos) {
+    if (marks->len == marks->cap) {
+        marks->cap = marks->cap ? marks->cap * 2 : 8;
+        marks->v = xrealloc(marks->v, marks->cap * sizeof(*marks->v));
+    }
+    marks->v[marks->len++] = pos;
+}
+
 /* Tekken v15 emits one or more adjacent calls, terminated by EOS.
  * Consuming a complete JSON value keeps delimiters in string arguments
  * (including source code containing another [TOOL_CALLS]) literal. */
-static bool json_mistral_call(const char **p, char **name, char **args) {
+static bool json_mistral_call(const char **p, char **name, char **args,
+                              const char *base, const mistral_offsets *controls, size_t call) {
     json_ws(p);
+    if (2 * call + 1 >= controls->len ||
+        controls->v[2 * call] != (size_t)(*p - base)) return false;
     if (!json_lit(p, "[TOOL_CALLS]")) return false;
     json_ws(p);
     const char *start = *p;
     while (**p && **p != '[' && !isspace((unsigned char)**p)) (*p)++;
     size_t n = (size_t)(*p - start);
     json_ws(p);
+    if (controls->v[2 * call + 1] != (size_t)(*p - base)) return false;
     if (!n || !json_lit(p, "[ARGS]")) return false;
     json_ws(p);
     if (**p != '{' || !json_raw_value(p, args)) return false;
