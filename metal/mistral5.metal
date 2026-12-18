@@ -297,7 +297,7 @@ struct ds4_metal_args_m5_conv {
     uint32_t n_tokens;
     uint32_t channels;
     uint32_t conv_k;
-    uint32_t save_t0;
+    uint32_t snapshots;
 };
 
 kernel void kernel_m5_conv1d_silu(
@@ -306,7 +306,7 @@ kernel void kernel_m5_conv1d_silu(
         device const float *cw,           /* [C][conv_k] */
         device float       *hist,         /* [conv_k - 1][C] (updated in-place) */
         device float       *out,          /* [T][C] */
-        device float       *hist_snap_t0, /* [conv_k - 1][C] (written after t==0 when save_t0!=0) */
+        device float       *hist_snap,    /* [T - 1][conv_k - 1][C] */
         uint gid [[thread_position_in_grid]]) {
     const uint c = gid;
     if (c >= args.channels) return;
@@ -327,8 +327,8 @@ kernel void kernel_m5_conv1d_silu(
         out[(uint64_t)t * C + c] = m5_silu(s);
         for (uint k = 0; k + 1u < HT; k++) hbuf[k] = hbuf[k + 1u];
         if (HT > 0u) hbuf[HT - 1u] = xv;
-        if (t == 0u && args.save_t0 != 0u) {
-            for (uint k = 0; k < HT; k++) hist_snap_t0[(uint64_t)k * C + c] = hbuf[k];
+        if (t < args.snapshots) {
+            for (uint k = 0; k < HT; k++) hist_snap[((uint64_t)t * HT + k) * C + c] = hbuf[k];
         }
     }
 
@@ -345,7 +345,7 @@ struct ds4_metal_args_m5_gdp_scan {
     uint32_t v_head_dim;
     uint32_t num_householder;
     float    decay_lower_bound;
-    uint32_t save_t0;
+    uint32_t snapshots;
 };
 
 /* One simdgroup per (column j, V head h) of S[h, 0..qk_d-1, j]; lane l keeps
@@ -363,7 +363,7 @@ kernel void kernel_m5_gdp_scan(
         device const float *dt_bias,   /* [v_h] */
         device float       *S_buf,     /* [v_h][qk_d][v_d] (updated in-place) */
         device float       *o_out,     /* [T][v_h * v_d] */
-        device float       *S_snap_t0, /* [v_h][qk_d][v_d] (written after t==0 when save_t0!=0) */
+        device float       *S_snap,    /* [T - 1][v_h][qk_d][v_d] */
         uint2  tgpig [[threadgroup_position_in_grid]],
         ushort tiisg [[thread_index_in_simdgroup]]) {
     const uint j = tgpig.x;
@@ -414,8 +414,8 @@ kernel void kernel_m5_gdp_scan(
         const float qinv = rsqrt(simd_sum(dot(qv, qv)) + 1e-6f) * q_scale;
         const float acc = simd_sum(dot(s, qv * qinv));
         if (tiisg == 0) o_out[(uint64_t)t * v_dim + (uint64_t)h * v_d + j] = acc;
-        if (t == 0u && args.save_t0 != 0u) {
-            device float *Ssnap = S_snap_t0 + (uint64_t)h * qk_d * v_d;
+        if (t < args.snapshots) {
+            device float *Ssnap = S_snap + ((uint64_t)t * args.v_heads + h) * qk_d * v_d;
             for (uint c = 0; c < 4u && i0 + c < qk_d; c++) Ssnap[(i0 + c) * v_d + j] = s[c];
         }
     }

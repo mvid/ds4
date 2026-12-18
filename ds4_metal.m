@@ -55136,8 +55136,9 @@ int ds4_gpu_m5_conv1d_silu_tensor(
         const ds4_gpu_tensor *x,
         const void *model_map, uint64_t model_size, uint64_t cw_offset,
         uint32_t n_tokens, uint32_t channels, uint32_t conv_k) {
-    struct { uint32_t n_tokens, channels, conv_k, save_t0; } args = {
-        n_tokens, channels, conv_k, hist_snap_t0 ? 1u : 0u
+    const uint32_t snapshots = hist_snap_t0 ? (n_tokens > 1u ? n_tokens - 1u : 1u) : 0u;
+    struct { uint32_t n_tokens, channels, conv_k, snapshots; } args = {
+        n_tokens, channels, conv_k, snapshots
     };
     qwen4_bind b[5];
     const uint64_t ht = conv_k > 1u ? (uint64_t)(conv_k - 1u) : 1u;
@@ -55146,7 +55147,8 @@ int ds4_gpu_m5_conv1d_silu_tensor(
         !qwen4_bind_weight(&b[1], model_map, model_size, cw_offset, (uint64_t)channels * conv_k * sizeof(float), "m5 conv cw") ||
         !qwen4_bind_tensor(&b[2], hist, ht * channels * sizeof(float), "m5 conv hist") ||
         !qwen4_bind_tensor(&b[3], out, (uint64_t)n_tokens * channels * sizeof(float), "m5 conv out") ||
-        !qwen4_bind_tensor(&b[4], hist_snap_t0 ? hist_snap_t0 : hist, ht * channels * sizeof(float), "m5 conv snap")) {
+        !qwen4_bind_tensor(&b[4], snapshots ? hist_snap_t0 : hist,
+                           (snapshots ? snapshots : 1u) * ht * channels * sizeof(float), "m5 conv snap")) {
         return 0;
     }
     return m5_dispatch(M5_K_CONV1D_SILU, &args, sizeof(args), b, 5,
@@ -55161,13 +55163,14 @@ int ds4_gpu_m5_gdp_scan_tensor(
         uint32_t n_tokens, uint32_t qk_heads, uint32_t v_heads,
         uint32_t qk_head_dim, uint32_t v_head_dim, uint32_t num_householder,
         float decay_lower_bound) {
+    const uint32_t snapshots = S_snap_t0 ? (n_tokens > 1u ? n_tokens - 1u : 1u) : 0u;
     struct {
         uint32_t n_tokens, qk_heads, v_heads, qk_head_dim, v_head_dim, num_householder;
         float decay_lower_bound;
-        uint32_t save_t0;
+        uint32_t snapshots;
     } args = {
         n_tokens, qk_heads, v_heads, qk_head_dim, v_head_dim, num_householder,
-        decay_lower_bound, S_snap_t0 ? 1u : 0u
+        decay_lower_bound, snapshots
     };
     const uint64_t qk_dim = (uint64_t)qk_heads * qk_head_dim;
     const uint64_t v_dim = (uint64_t)v_heads * v_head_dim;
@@ -55182,7 +55185,8 @@ int ds4_gpu_m5_gdp_scan_tensor(
         !qwen4_bind_weight(&b[6], model_map, model_size, dt_bias_offset, (uint64_t)v_heads * sizeof(float), "m5 gdp dt_bias") ||
         !qwen4_bind_tensor(&b[7], S_buf, (uint64_t)v_heads * qk_head_dim * v_head_dim * sizeof(float), "m5 gdp S") ||
         !qwen4_bind_tensor(&b[8], o_out, (uint64_t)n_tokens * v_dim * sizeof(float), "m5 gdp o") ||
-        !qwen4_bind_tensor(&b[9], S_snap_t0 ? S_snap_t0 : S_buf, (uint64_t)v_heads * qk_head_dim * v_head_dim * sizeof(float), "m5 gdp snap")) {
+        !qwen4_bind_tensor(&b[9], snapshots ? S_snap_t0 : S_buf,
+                           (snapshots ? snapshots : 1u) * v_dim * qk_head_dim * sizeof(float), "m5 gdp snap")) {
         return 0;
     }
     /* One simdgroup per column of S; a lane holds four rows of it. */
