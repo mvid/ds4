@@ -14,6 +14,8 @@ from __future__ import annotations
 
 import array
 import base64
+import csv
+import io
 import json
 import math
 import os
@@ -156,6 +158,44 @@ def write_safetensors(path: str, tensors: dict[str, tuple[list[int], array.array
         fp.write(hdr_bytes)
         for c in chunks:
             fp.write(c)
+
+
+def test_packed_expert_batches(tmp: str) -> None:
+    src = os.path.join(tmp, "packed_shards")
+    os.makedirs(src)
+    shape = (64, 1, 17)
+    codes = bytes((i + i // 32) & 255 for i in range(17 * 32))
+    scales = bytes(range(111, 145))
+    weights, factors = {}, {}
+    for e in range(17):
+        key = f"layers.0.experts.{e}.w1.weight"
+        weights[key] = ("I8" if e % 2 else "U8", [1, 32], codes[e * 32:(e + 1) * 32])
+        factors[key + "_scale"] = ("U8", [1, 2], scales[e * 2:(e + 1) * 2])
+    scale_path = os.path.join(src, "scales.safetensors")
+    write_safetensors(os.path.join(src, "codes.safetensors"), weights)
+    write_safetensors(scale_path, factors)
+    ql = m5c.QuantsLib()
+    store = m5c.SafetensorsStore(src)
+    try:
+        for qt in (m5c.QTYPE_MXFP4, m5c.QTYPE_Q8_0, m5c.QTYPE_F32):
+            expected = ql.repack_mxfp4_raw_mt(codes, scales, shape, qt, n_threads=1)
+            out = io.BytesIO()
+            size = m5c._write_packed_experts(out, store, ql, "layers.0", "w1", shape, qt, 2)
+            assert size == len(expected) and out.getvalue() == expected, qt
+    finally:
+        store.close()
+
+    # A short final read must not reuse a scale from the previous batch.
+    os.truncate(scale_path, os.path.getsize(scale_path) - 1)
+    store = m5c.SafetensorsStore(src)
+    try:
+        m5c._write_packed_experts(io.BytesIO(), store, ql, "layers.0", "w1", shape, m5c.QTYPE_MXFP4, 2)
+    except ValueError as exc:
+        assert "experts.16.w1.weight_scale" in str(exc), exc
+    else:
+        raise AssertionError("accepted truncated expert scales")
+    finally:
+        store.close()
 
 
 def test_real_checkpoint_converter(tmp: str) -> None:
@@ -629,6 +669,25 @@ def test_metal_vs_cpu_parity(tmp: str) -> None:
         summary = ", ".join(f"ch{k}={v:.2e}" for k, v in mads.items())
         print(f"[PASS] {label} ({gpu_name} vs CPU): {summary} argmax={arg_ok}/{T}")
 
+    if gpu_flag == "--metal":
+        model = os.path.join(tmp, "m5_metal_f32_logit_dsa.gguf")
+        for chunk in (64, 256):
+            dest = os.path.join(tmp, f"prefill-{chunk}.json")
+            result = run(
+                [DS4_BIN, "--metal", "-m", model, "--ctx", "262144", "--prefill-chunk", str(chunk),
+                 "--raw", "-p", "abcdefg" * 48, "--dump-logits", dest],
+                env=lock_env,
+            )
+            assert f"prefill_cap={chunk} " in result.stderr, result.stderr
+            with open(dest) as fp:
+                data = json.load(fp)
+            assert data["prompt_tokens"] > 256
+            if chunk == 64:
+                baseline = data["logits"]
+            else:
+                assert data["logits"] == baseline
+        print("[PASS] Mistral 5 Metal: wider prefill preserves logits with a long context allocation")
+
     # Byte-identical greedy generation (--cpu vs GPU) on F32 (and Q8_0 on Metal where activations stay FP32)
     gen_labels = ("m5_metal_f32_logit_dsa", "m5_metal_q8_mxfp4_exps") if gpu_flag == "--metal" else ("m5_metal_f32_logit_dsa",)
     for label in gen_labels:
@@ -713,6 +772,35 @@ def _http_json(url: str, body: dict | None = None) -> dict:
     with urllib.request.urlopen(req, timeout=30) as resp:
         assert resp.status == 200, f"HTTP {resp.status} for {url}"
         return json.loads(resp.read().decode("utf-8", errors="replace"))
+
+
+def test_bench_snapshot(tmp: str) -> None:
+    bench = os.path.join(REPO_ROOT, "ds4-bench")
+    if not os.path.exists(bench):
+        print("[SKIP] bench_snapshot (ds4-bench not built)")
+        return
+    prompt = os.path.join(tmp, "bench.txt")
+    with open(prompt, "w") as fp:
+        fp.write("Mistral 5 benchmark " * 8)
+    for backend in ("--cpu", detect_gpu_flag()):
+        if not backend:
+            continue
+        for label in ("f32_score_dense", "f32_logit_dsa"):
+            model = os.path.join(tmp, label + ".gguf")
+            cmd = [bench, backend, "-m", model, "--prompt-file", prompt,
+                   "--ctx-max", "32", "--ctx-alloc", "64", "--gen-tokens", "2", "--prefill-chunk", "16",
+                   "--dump-frontier-logits-dir", tmp]
+            env = {"DS4_LOCK_FILE": os.path.join(tmp, "ds4.lock")}
+            sweep = run(cmd + ["--ctx-start", "16", "--step-incr", "16"], env=env)
+            first, second = csv.DictReader(sweep.stdout.splitlines())
+            assert int(first["kvcache_bytes"]) > 0 and int(second["ctx_tokens"]) == 32
+            path = os.path.join(tmp, "frontier_000032.logits.json")
+            with open(path) as fp:
+                restored = json.load(fp)["logits"]
+            run(cmd + ["--ctx-start", "32"], env=env)
+            with open(path) as fp:
+                assert restored == json.load(fp)["logits"], (backend, label)
+            print(f"[PASS] {label} ({backend}): restored and cold prefill logits match")
 
 
 def test_server_and_snapshot_roundtrip(tmp: str) -> None:
@@ -1060,10 +1148,12 @@ def main() -> None:
         run_parity_case(tmp, "bf16_score", "bf16", None, "score", False, seq8, None, 0.995, False)
         run_parity_case(tmp, "q8_0_logit_dsa", "q8_0", None, "logit", True, seq8, None, 0.92, False)
         run_parity_case(tmp, "q8_0_mxfp4_exps", "q8_0", "mxfp4", "score", False, seq8, None, 0.90, False)
+        test_packed_expert_batches(tmp)
         test_real_checkpoint_converter(tmp)
         test_tokenizer_and_generation(tmp)
         test_metal_vs_cpu_parity(tmp)
         test_metal_ssd_streaming_parity(tmp)
+        test_bench_snapshot(tmp)
         test_server_and_snapshot_roundtrip(tmp)
         test_mtp_speculative_parity(tmp)
         test_vision_multimodal_parity(tmp)

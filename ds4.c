@@ -1165,6 +1165,8 @@ typedef struct {
     uint32_t dsa_n_head;
     uint32_t dsa_head_dim;
     uint32_t dsa_top_k;
+    bool mtp_attn;
+    bool mtp_index;
 } ds4_mistral5_cfg;
 
 static ds4_mistral5_cfg g_ds4_m5;
@@ -1282,12 +1284,29 @@ static ds4_context_memory qwen4_graph_memory_estimate(uint32_t ctx, uint32_t pre
     return m;
 }
 
+/* Keep the DSA workspace at 128 MiB or 64 full-context rows, whichever is larger. */
+static uint32_t m5_score_rows(uint32_t ctx, uint32_t tokens) {
+    uint32_t rows = (128u << 20) / ((uint64_t)ctx * sizeof(float));
+    if (rows < 64u) rows = 64u;
+    return tokens < rows ? tokens : rows;
+}
+
+static uint32_t m5_prefill_cap(uint32_t ctx, uint32_t requested) {
+    uint32_t cap = requested ? requested : 512u;
+    if (cap > ctx) cap = ctx;
+    if (!g_ds4_m5.dsa_n_head) return cap;
+    uint32_t rows = m5_score_rows(ctx, cap);
+#if defined(__APPLE__) && !defined(DS4_NO_GPU)
+    /* An explicit Metal batch can use more rows while the live prefix is short. */
+    if (requested && rows < cap && rows < 512u) return cap < 512u ? cap : 512u;
+#endif
+    return rows;
+}
+
 static ds4_context_memory mistral5_context_memory_estimate(uint32_t ctx, uint32_t prefill_chunk) {
     ds4_context_memory m = {0};
     if (ctx == 0) ctx = 1u;
-    uint32_t T = prefill_chunk > 0 ? prefill_chunk : 256u;
-    if (g_ds4_m5.dsa_n_head > 0 && T > 64u) T = 64u;
-    if (T > ctx) T = ctx;
+    const uint32_t T = m5_prefill_cap(ctx, prefill_chunk);
 
     const uint64_t E = DS4_N_EMBD, V = DS4_N_VOCAB;
     const uint64_t WR = g_ds4_m5.wide_residual_count;
@@ -1316,25 +1335,28 @@ static ds4_context_memory mistral5_context_memory_estimate(uint32_t ctx, uint32_
     m.raw_cap = ctx;
     m.comp_cap = ctx;
     /* Attention KV cache (f32 K + V per attention block) */
-    m.raw_bytes = (uint64_t)n_attn * 2u * ctx * KV_DIM * sizeof(float);
+    m.raw_bytes = (uint64_t)(n_attn + g_ds4_m5.mtp_attn) * 2u * ctx * KV_DIM * sizeof(float);
     /* DSA indexer K cache + GDP recurrent state + conv1d histories */
     const uint64_t dsa_cache = g_ds4_m5.dsa_n_head > 0
-        ? (uint64_t)n_attn * ctx * g_ds4_m5.dsa_head_dim * sizeof(float) : 0u;
+        ? (uint64_t)(n_attn + g_ds4_m5.mtp_index) * ctx * g_ds4_m5.dsa_head_dim * sizeof(float) : 0u;
     const uint64_t gdp_state = (uint64_t)n_gdp *
         ((uint64_t)g_ds4_m5.gdp_v_head * g_ds4_m5.gdp_qk_head_dim * g_ds4_m5.gdp_v_head_dim +
          HT * (QK_DIM + NH * QK_DIM + NH * V_DIM)) * sizeof(float);
-    m.compressed_bytes = dsa_cache + gdp_state;
+    const bool mtp = DS4_N_NEXTN_PREDICT > 0;
+    m.compressed_bytes = dsa_cache + gdp_state * (mtp ? 2u : 1u);
 
     uint64_t row_f32 = 1u + 2u * WR * E + 4u * E + MAX_Q + MAX_K + MAX_V +
         QK_DIM + NH * QK_DIM + NH * V_DIM +
         (1u + NH) * g_ds4_m5.gdp_v_head + 2u * V_DIM + MAX_O + MAX_FF +
-        NE + 2u * K + 3u * LD + K * FE;
+        NE + 4u * K + 3u * LD + K * FE;
+    uint64_t fixed = 3u * V + 3u;
+    if (mtp) fixed += 2u * V + 8u * E + FD;
     if (g_ds4_m5.dsa_n_head > 0) {
         row_f32 += E + (uint64_t)g_ds4_m5.dsa_n_head * g_ds4_m5.dsa_head_dim +
-            g_ds4_m5.dsa_head_dim + g_ds4_m5.dsa_n_head + ctx + g_ds4_m5.dsa_top_k;
+            g_ds4_m5.dsa_head_dim + g_ds4_m5.dsa_n_head + g_ds4_m5.dsa_top_k;
+        fixed += (uint64_t)m5_score_rows(ctx, T) * ctx;
     }
-    /* GPU logits + host logits/sample_probs */
-    m.scratch_bytes = ((uint64_t)T * row_f32 + 3u * V) * sizeof(float);
+    m.scratch_bytes = ((uint64_t)T * row_f32 + fixed) * sizeof(float);
     m.total_bytes = m.raw_bytes + m.compressed_bytes + m.scratch_bytes;
     return m;
 }
@@ -8002,6 +8024,8 @@ static void config_validate_mistral5_model(const ds4_model *m) {
     uint32_t nextn = 0;
     (void)model_get_u32(m, "mistral5.nextn_predict_layers", &nextn);
     g_ds4_shape.n_nextn_predict = nextn > 0 ? 1u : 0u;
+    g_ds4_m5.mtp_attn = nextn && model_find_tensor(m, "mtp.attn_q.weight");
+    g_ds4_m5.mtp_index = g_ds4_m5.mtp_attn && model_find_tensor(m, "mtp.idx_wq_b.weight");
 
     ds4_array_ref tokens;
     if (!model_get_array(m, "tokenizer.ggml.tokens", &tokens) || tokens.len != DS4_N_VOCAB) {
@@ -67466,6 +67490,7 @@ static int ds41_load_payload(ds4_session *s, FILE *fp, const uint32_t *h,
 #ifdef DS4_HAS_QWEN4_GPU
 static uint64_t qwen4_payload_tensor_bytes(uint32_t rows, uint32_t mtp_rows, bool tail);
 #endif
+static uint64_t mistral5_payload_tensor_bytes(uint32_t rows);
 
 uint64_t ds4_session_payload_bytes(ds4_session *s) {
     if (s && !s->distributed && ds4_session_is_qwen4(s)) {
@@ -67488,6 +67513,12 @@ uint64_t ds4_session_payload_bytes(ds4_session *s) {
     }
     if (!s || !s->checkpoint_valid) return 0;
     if (s->distributed) return 0;
+    if (ds4_model_is_mistral5()) {
+        const uint32_t rows = (uint32_t)s->checkpoint.len;
+        return (uint64_t)DS4_SESSION_PAYLOAD_U32_FIELDS * sizeof(uint32_t) +
+               (uint64_t)rows * sizeof(uint32_t) + (uint64_t)DS4_N_VOCAB * sizeof(float) +
+               mistral5_payload_tensor_bytes(rows);
+    }
 #ifdef DS4_HAS_DEEPSEEK41_GPU
     if (ds4_session_is_ds41(s)) {
         if (!s->ds41_graph_ready || !s->ds41_graph.valid ||
@@ -73941,6 +73972,8 @@ static void mistral5_vision_weights_bind(ds4_mistral5_vision_weights *vw, const 
     vw->proj0_b       = model_find_tensor(vm, "v.proj.0.bias");
     vw->proj2_w       = required_tensor(vm, "v.proj.2.weight");
     vw->proj2_b       = model_find_tensor(vm, "v.proj.2.bias");
+    tensor_expect_layout(vw->proj0_w, vw->proj0_w->type, 2, vw->dim, vw->proj_dim, 0);
+    tensor_expect_layout(vw->proj2_w, vw->proj2_w->type, 2, vw->proj_dim, vw->proj_dim, 0);
 
     char name[96];
     for (uint32_t il = 0; il < vw->n_layers; il++) {
@@ -74009,10 +74042,131 @@ static inline float m5_vis_gelu(float x, bool tanh_approx) {
     return 0.5f * x * (1.0f + erff(x * 0.7071067811865475f));
 }
 
+/* Keep other vision GGUFs (including the miniature parity fixture) on
+ * the reference path. The Metal attention kernel owns 128 channels/head. */
+static bool m5_vis_use_metal(const ds4_engine *e) {
+#if defined(__APPLE__) && !defined(DS4_NO_GPU)
+    if (e->backend != DS4_BACKEND_METAL) return false;
+    const ds4_mistral5_vision_weights *w = &e->mistral5_vision_weights;
+    if (w->head_dim != 128u || w->spatial_merge_size != 2u ||
+        w->patch_size != 14u || w->dim != 2048u || w->ff_dim != 6144u ||
+        (w->proj_dim != 3072u && w->proj_dim != 5632u) || w->proj0_b || w->proj2_b ||
+        w->patch_conv->type != DS4_TENSOR_F32 ||
+        w->patch_merger->type != DS4_TENSOR_BF16 ||
+        w->proj0_w->type != DS4_TENSOR_BF16 || w->proj2_w->type != DS4_TENSOR_BF16 ||
+        (w->ln_pre && w->ln_pre->type != DS4_TENSOR_F32) ||
+        (w->pre_proj_norm && w->pre_proj_norm->type != DS4_TENSOR_F32)) return false;
+    for (uint32_t i = 0; i < w->n_layers; i++) {
+        if (w->layer[i].attn_norm->type != DS4_TENSOR_F32 ||
+            w->layer[i].ffn_norm->type != DS4_TENSOR_F32 ||
+            w->layer[i].attn_q->type != DS4_TENSOR_BF16 ||
+            w->layer[i].attn_k->type != DS4_TENSOR_BF16 ||
+            w->layer[i].attn_v->type != DS4_TENSOR_BF16 ||
+            w->layer[i].attn_out->type != DS4_TENSOR_BF16 ||
+            w->layer[i].ffn_gate->type != DS4_TENSOR_BF16 ||
+            w->layer[i].ffn_up->type != DS4_TENSOR_BF16 ||
+            w->layer[i].ffn_down->type != DS4_TENSOR_BF16) return false;
+    }
+    return true;
+#else
+    (void)e;
+    return false;
+#endif
+}
+
+#if defined(__APPLE__) && !defined(DS4_NO_GPU)
+#ifdef DS4_TEST_HOOKS
+static unsigned m5_vis_metal_encodes;
+#endif
+
+static bool m5_vis_metal_encode(const ds4_model *vm, const ds4_mistral5_vision_weights *w,
+        const float *patches, const float *rope_cos, const float *rope_sin,
+        uint32_t width, uint32_t height, float *out) {
+    const uint32_t D = w->dim, F = w->ff_dim, E = w->proj_dim;
+    const uint32_t P = 3u * w->patch_size * w->patch_size;
+    if (ds4_gpu_commands_active() || !width || !height || width > UINT32_MAX / height / F) return false;
+    const uint32_t n = width * height, m = n / 4u;
+    const uint64_t row_bytes = (uint64_t)n * sizeof(float);
+    const uint64_t rope_bytes = row_bytes * (w->head_dim / 2u);
+    ds4_gpu_tensor *h = ds4_gpu_tensor_alloc(row_bytes * D);
+    ds4_gpu_tensor *tmp = ds4_gpu_tensor_alloc(row_bytes * D);
+    ds4_gpu_tensor *v = ds4_gpu_tensor_alloc(row_bytes * D);
+    /* Q and K expire before the FFN. Reuse those allocations for gate and up. */
+    ds4_gpu_tensor *q = ds4_gpu_tensor_alloc(row_bytes * F);
+    ds4_gpu_tensor *k = ds4_gpu_tensor_alloc(row_bytes * F);
+    ds4_gpu_tensor *rc = ds4_gpu_tensor_alloc(rope_bytes);
+    ds4_gpu_tensor *rs = ds4_gpu_tensor_alloc(rope_bytes);
+    bool ok = h && tmp && v && q && k && rc && rs &&
+              ds4_gpu_tensor_write(tmp, 0, patches, row_bytes * P) &&
+              ds4_gpu_tensor_write(rc, 0, rope_cos, rope_bytes) &&
+              ds4_gpu_tensor_write(rs, 0, rope_sin, rope_bytes) &&
+              ds4_gpu_begin_commands();
+    if (!ok) goto cleanup;
+
+/* The Qwen dense path keeps activations in FP32 even with BF16 weights.
+ * Half intermediates can overflow on full-resolution images. */
+#define M5_VIS_MM(y, weight, x, in_dim, out_dim, rows) \
+    ds4_gpu_qwen4_dense_mm_tensor(y, x, vm->map, vm->size, (weight)->abs_offset, (weight)->type, rows, in_dim, out_dim)
+#define M5_VIS_NORM(y, weight, x) \
+    ds4_gpu_m5_rmsnorm_tensor(y, x, vm->map, vm->size, (weight)->abs_offset, n, D, 0, w->norm_eps)
+    ok = ds4_gpu_matmul_f32_tensor(h, vm->map, vm->size, w->patch_conv->abs_offset, P, D, tmp, n);
+    if (ok && w->ln_pre) ok = M5_VIS_NORM(h, w->ln_pre, h);
+    for (uint32_t i = 0; ok && i < w->n_layers; i++) {
+        ok = M5_VIS_NORM(tmp, w->layer[i].attn_norm, h) &&
+             M5_VIS_MM(q, w->layer[i].attn_q, tmp, D, D, n) &&
+             M5_VIS_MM(k, w->layer[i].attn_k, tmp, D, D, n) &&
+             M5_VIS_MM(v, w->layer[i].attn_v, tmp, D, D, n) &&
+             ds4_gpu_m5_vis_attention(tmp, q, k, v, rc, rs, n, w->n_heads) &&
+             M5_VIS_MM(v, w->layer[i].attn_out, tmp, D, D, n) &&
+             ds4_gpu_add_tensor(h, h, v, n * D) &&
+             M5_VIS_NORM(tmp, w->layer[i].ffn_norm, h) &&
+             M5_VIS_MM(q, w->layer[i].ffn_gate, tmp, D, F, n) &&
+             M5_VIS_MM(k, w->layer[i].ffn_up, tmp, D, F, n) &&
+             ds4_gpu_swiglu_tensor(q, q, k, n * F, 0.0f, 1.0f) &&
+             M5_VIS_MM(v, w->layer[i].ffn_down, q, F, D, n) &&
+             ds4_gpu_add_tensor(h, h, v, n * D);
+    }
+    if (ok && w->pre_proj_norm) ok = M5_VIS_NORM(h, w->pre_proj_norm, h);
+    /* Each merged row reuses 4 * D floats in h and tmp, enough for both Nano and Flash. */
+    ok = ok && ds4_gpu_m5_vis_merge(tmp, h, width, height, D) &&
+         M5_VIS_MM(h, w->patch_merger, tmp, 4u * D, D, m) &&
+         M5_VIS_MM(tmp, w->proj0_w, h, D, E, m) &&
+         ds4_gpu_m5_vis_gelu(tmp, m * E, w->gelu_tanh) &&
+         M5_VIS_MM(h, w->proj2_w, tmp, E, E, m);
+#undef M5_VIS_NORM
+#undef M5_VIS_MM
+    if (!ds4_gpu_end_commands()) ok = false;
+    if (ok) ok = ds4_gpu_tensor_read(h, 0, out, (uint64_t)m * E * sizeof(float));
+    /* Never inject a non-finite image row into the text KV cache. Check
+     * exponent bits directly because release builds use -ffast-math. */
+    for (size_t i = 0; ok && i < (size_t)m * E; i++) {
+        uint32_t bits;
+        memcpy(&bits, out + i, sizeof(bits));
+        if ((bits & 0x7f800000u) == 0x7f800000u) {
+            fprintf(stderr, "ds4: non-finite Mistral 5 vision embedding at %zu\n", i);
+            ok = false;
+        }
+    }
+#ifdef DS4_TEST_HOOKS
+    if (ok) m5_vis_metal_encodes++;
+#endif
+cleanup:
+    ds4_gpu_tensor_free(rs);
+    ds4_gpu_tensor_free(rc);
+    ds4_gpu_tensor_free(k);
+    ds4_gpu_tensor_free(q);
+    ds4_gpu_tensor_free(v);
+    ds4_gpu_tensor_free(tmp);
+    ds4_gpu_tensor_free(h);
+    return ok;
+}
+#endif
+
 static int mistral5_vision_encode_image(
         const ds4_model                   *vm,
         const ds4_mistral5_vision_weights *vw,
         const ds4_image                   *image,
+        bool                               metal,
         float                            **out_emb,
         uint32_t                          *out_tokens,
         uint32_t                          *out_gw,
@@ -74094,18 +74248,7 @@ static int mistral5_vision_encode_image(
     }
     free(chw);
 
-    /* 3. patch_conv + ln_pre */
-    float *h = xmalloc((size_t)Np * D * sizeof(float));
-    m5_vis_mm_mt(vm, vw->patch_conv, patches, h, Np);
-    free(patches);
-    if (vw->ln_pre) {
-        const float *g = qwen4_ref_f32(vm, vw->ln_pre);
-        for (uint32_t i = 0; i < Np; i++) {
-            qwen4_ref_rms(h + (size_t)i * D, h + (size_t)i * D, g, D, vw->norm_eps);
-        }
-    }
-
-    /* 4. Precompute 2D RoPE (freqs[::2] for row, freqs[1::2] for col) */
+    /* 3. Precompute 2D RoPE (freqs[::2] for row, freqs[1::2] for col) */
     const uint32_t half = HD / 2u;
     const uint32_t qtr = HD / 4u;
     float *rope_cos = xmalloc((size_t)Np * half * sizeof(float));
@@ -74128,6 +74271,42 @@ static int mistral5_vision_encode_image(
         }
     }
     free(inv_freq);
+
+    *out_tokens = Nm;
+    *out_gw     = Wm;
+    *out_gh     = Hm;
+    *out_cw     = tw;
+    *out_ch     = th;
+
+#if defined(__APPLE__) && !defined(DS4_NO_GPU)
+    if (metal) {
+        float *out = xmalloc((size_t)Nm * E * sizeof(float));
+        const bool ok = m5_vis_metal_encode(vm, vw, patches, rope_cos, rope_sin, Wp, Hp, out);
+        free(rope_sin);
+        free(rope_cos);
+        free(patches);
+        if (!ok) {
+            free(out);
+            if (err && err_cap) snprintf(err, err_cap, "Mistral 5 Metal vision encoding failed");
+            return 0;
+        }
+        *out_emb = out;
+        return 1;
+    }
+#else
+    (void)metal;
+#endif
+
+    /* 4. patch_conv + ln_pre */
+    float *h = xmalloc((size_t)Np * D * sizeof(float));
+    m5_vis_mm_mt(vm, vw->patch_conv, patches, h, Np);
+    free(patches);
+    if (vw->ln_pre) {
+        const float *g = qwen4_ref_f32(vm, vw->ln_pre);
+        for (uint32_t i = 0; i < Np; i++) {
+            qwen4_ref_rms(h + (size_t)i * D, h + (size_t)i * D, g, D, vw->norm_eps);
+        }
+    }
 
     /* 5. ViT transformer layers (bidirectional MHA + SwiGLU FFN) */
     float *xn   = xmalloc((size_t)Np * D * sizeof(float));
@@ -74271,12 +74450,7 @@ static int mistral5_vision_encode_image(
         }
     }
 
-    *out_emb    = p2;
-    *out_tokens = Nm;
-    *out_gw     = Wm;
-    *out_gh     = Hm;
-    *out_cw     = tw;
-    *out_ch     = th;
+    *out_emb = p2;
     return 1;
 }
 
@@ -75104,7 +75278,9 @@ static bool m5_graph_alloc(ds4_m5_gpu_graph *g, const ds4_model *m, const ds4_we
         g->idx_qi     = m5_alloc_f32(T * IH * ID);
         g->idx_ki_raw = m5_alloc_f32(T * ID);
         g->idx_wi     = m5_alloc_f32(T * IH);
-        g->idx_scores = m5_alloc_f32(T * ctx_cap);
+        uint32_t rows = m5_score_rows(ctx_cap, cap_tokens);
+        if (rows < logit_rows) rows = logit_rows;
+        g->idx_scores = m5_alloc_f32((uint64_t)rows * ctx_cap);
         g->idx_sel    = m5_alloc_i32(T * g_ds4_m5.dsa_top_k);
         ok = ok && g->idx_qin && g->idx_qi && g->idx_ki_raw && g->idx_wi && g->idx_scores && g->idx_sel;
     }
@@ -78910,15 +79086,17 @@ static int ds4_engine_open_internal(ds4_engine **out,
             return 1;
         }
         if (ds4_model_is_mistral5()) {
-            if (external_vision) model_open(&e->vision_model, opt->vision_path, false, false);
+            if (external_vision) {
+                model_open(&e->vision_model, opt->vision_path, opt->backend == DS4_BACKEND_METAL, false);
+            }
             mistral5_vision_weights_bind(&e->mistral5_vision_weights, &e->vision_model);
             config_expect_u32("Mistral 5 vision projection_dim", e->mistral5_vision_weights.proj_dim, DS4_N_EMBD);
             e->vision_kind = DS4_VISION_MISTRAL5;
             e->vision_ready = true;
-            fprintf(stderr, "ds4: Mistral 5 vision encoder loaded (%u layers, dim=%u->%u, patch=%u, merge=%u)\n",
+            fprintf(stderr, "ds4: Mistral 5 vision encoder loaded (%u layers, dim=%u->%u, patch=%u, merge=%u, backend=%s)\n",
                     e->mistral5_vision_weights.n_layers, e->mistral5_vision_weights.dim,
                     e->mistral5_vision_weights.proj_dim, e->mistral5_vision_weights.patch_size,
-                    e->mistral5_vision_weights.spatial_merge_size);
+                    e->mistral5_vision_weights.spatial_merge_size, m5_vis_use_metal(e) ? "metal" : "cpu");
         } else {
         if (external_vision) {
             if (opt->backend != DS4_BACKEND_METAL &&
@@ -80797,7 +80975,8 @@ static int ds4_engine_vision_encode_image(
         float *embedding = NULL;
         uint32_t token_count = 0, gw = 0, gh = 0, cw = 0, ch = 0;
         if (!mistral5_vision_encode_image(&e->vision_model, &e->mistral5_vision_weights,
-                                          image, &embedding, &token_count, &gw, &gh, &cw, &ch,
+                                          image, m5_vis_use_metal(e),
+                                          &embedding, &token_count, &gw, &gh, &cw, &ch,
                                           error, error_cap)) {
             return 0;
         }
@@ -81500,15 +81679,7 @@ int ds4_session_create(ds4_session **out, ds4_engine *e, int ctx_size) {
     s->ctx_size = ctx_size;
 #ifdef DS4_HAS_MISTRAL5_GPU
     if (ds4_model_is_mistral5()) {
-        uint32_t cap = e->prefill_chunk > 0 ? (uint32_t)e->prefill_chunk : 512u;
-        if (g_ds4_m5.dsa_n_head > 0 && ctx_size > 0) {
-            /* Keep DSA idx_scores[cap * ctx_size] <= 128 MiB while still batching
-             * large prefill chunks (512 tok/chunk up to 64k ctx, 256 at 128k). */
-            uint32_t dsa_cap = (uint32_t)((128u * 1024u * 1024u) / ((uint64_t)ctx_size * sizeof(float)));
-            if (dsa_cap < 64u) dsa_cap = 64u;
-            if (cap > dsa_cap) cap = dsa_cap;
-        }
-        if (cap > (uint32_t)ctx_size) cap = (uint32_t)ctx_size;
+        const uint32_t cap = m5_prefill_cap((uint32_t)ctx_size, e->prefill_chunk);
         if (!m5_graph_alloc(&s->m5_graph, &e->model, &e->weights, (uint32_t)ctx_size, cap, 1u,
                             e->ssd_streaming, e->ssd_streaming_cache_experts,
                             e->ssd_streaming_cache_bytes)) {
@@ -84428,7 +84599,12 @@ static int ds4_session_sync_internal(ds4_session *s, const ds4_tokens *prompt, c
                 return DS4_SESSION_SYNC_INTERRUPTED;
             }
             const uint32_t rem = (uint32_t)(prompt->len - i);
-            const uint32_t step = rem < s->m5_graph.cap_tokens ? rem : s->m5_graph.cap_tokens;
+            uint32_t step = rem < s->m5_graph.cap_tokens ? rem : s->m5_graph.cap_tokens;
+            if (s->m5_graph.idx_scores) {
+                const uint64_t words = ds4_gpu_tensor_bytes(s->m5_graph.idx_scores) / sizeof(float);
+                const uint64_t rows = words / ((uint64_t)i + step);
+                if (step > rows) step = (uint32_t)rows;
+            }
             const bool last = (i + (int)step == prompt->len);
             if (!m5_graph_forward_tokens(&s->m5_graph, &e->model, &e->weights,
                                          prompt->v + i, step, false, last ? s->logits : NULL)) {
