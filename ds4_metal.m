@@ -55399,9 +55399,11 @@ int ds4_gpu_m5_dsa_select_tensor(
     const uint32_t width = pos0 + n_tokens;
     if (width <= top_k) return 1; /* dense causal attention ignores sel */
     if (width >= 32 && n_tokens >= 8 && idx_head_dim == 128 && (idx_heads == 4 || idx_heads == 8)) {
-        /* A partial wide tile repeats up to 31 queries. Keep the short tile for tails. */
+        /* At 1M keys the score buffer fits only 32 rows. Size the grid by
+         * score count, but avoid repeating queries in a partial wide tile. */
         const uint32_t wide_nq = 128u / idx_heads;
-        const bool wide = width >= 16384 && n_tokens >= 128 && n_tokens % wide_nq == 0;
+        const bool wide = width >= 16384 && n_tokens >= 32 && n_tokens % wide_nq == 0 &&
+                          (uint64_t)width * n_tokens >= 16384u * 128u;
         const uint32_t nq = wide ? wide_nq : 32u / idx_heads;
         const int kernel = cache_f16
             ? (wide ? M5_K_DSA_SCORES_MM128_F16 : M5_K_DSA_SCORES_MM_F16)

@@ -5530,6 +5530,7 @@ static void test_metal_m5_dsa_exact(void) {
     const uint32_t cases[][3] = {
         {1, 20000, 8}, {2, 20000, 8}, {1, 9000, 8}, {2, 70001, 8}, {1, 20000, 4},
         {128, 16387, 4}, {128, 16401, 8}, {129, 16401, 8}, {3, 131075, 8},
+        {32, 65536, 4}, {32, 65537, 8}, {33, 65537, 8},
     };
     for (uint32_t test = 0; test < 2 * (sizeof(cases) / sizeof(*cases)); test++) {
         const uint32_t c = test / 2;
