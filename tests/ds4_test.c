@@ -5531,6 +5531,7 @@ static void test_metal_m5_dsa_exact(void) {
         {1, 20000, 8}, {2, 20000, 8}, {1, 9000, 8}, {2, 70001, 8}, {1, 20000, 4},
         {128, 16387, 4}, {128, 16401, 8}, {129, 16401, 8}, {3, 131075, 8},
         {32, 65536, 4}, {32, 65537, 8}, {33, 65537, 8},
+        {16, 32767, 4}, {16, 32768, 4}, {16, 131072, 8}, {17, 131073, 8},
     };
     for (uint32_t test = 0; test < 2 * (sizeof(cases) / sizeof(*cases)); test++) {
         const uint32_t c = test / 2;
@@ -5611,9 +5612,9 @@ static void test_metal_m5_dsa_exact(void) {
 }
 
 static void test_metal_m5_dsa_cutoff(void) {
-    /* The causal prefixes put 3071, 3072 and 3073 keys in one cutoff bin.
-     * Only the low ten bits of their scores differ. */
-    enum { T = 3, WIDTH = 131072, IH = 8, ID = 128, K = 2048, START = WIDTH - 3073 };
+    /* Stay above the split limit. The last three prefixes put 3071, 3072
+     * and 3073 keys in one cutoff bin, differing only in the low ten bits. */
+    enum { T = 33, WIDTH = 131072, IH = 8, ID = 128, K = 2048, START = WIDTH - 3073 };
     ds4_gpu_tensor *qi = ds4_gpu_tensor_alloc(T * IH * ID * sizeof(float));
     ds4_gpu_tensor *wi = ds4_gpu_tensor_alloc(T * IH * sizeof(float));
     ds4_gpu_tensor *keys = ds4_gpu_tensor_alloc(WIDTH * ID * sizeof(float));
