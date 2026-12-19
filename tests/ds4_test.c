@@ -5469,27 +5469,20 @@ static int test_cmp_i64_desc(const void *a, const void *b) {
     return x < y ? 1 : x > y ? -1 : 0;
 }
 
-/* Mistral 5 decode-sized DSA scoring and top-k. Integer queries and keys make
- * every score exact, so the CPU can name the expected keys in order: winners
- * by position, then the lowest-position ties. Repeated key patterns create
- * many ties, half of them at zero. Cover one and two rows on the split path,
- * one row below its threshold, and Nano's four indexer heads, with F32 and
- * F16 keys. */
-static float test_m5_dsa_key(uint32_t j, uint32_t d) {
-    const uint32_t patterns = 61, p = (j * 2654435761u) % patterns;
-    return p < patterns / 2 ? 0.0f : (float)((p * 31u + d * 17u) % 5u) - 2.0f;
-}
-
-static void test_metal_m5_dsa_decode_exact(void) {
-    enum { ID = 128, K = 2048 };
-    const uint32_t cases[][4] = {{1, 20000, 8, 0}, {2, 20000, 8, 0}, {1, 9000, 8, 0}, {2, 70001, 8, 0},
-                                 {1, 20000, 4, 0}, {1, 20000, 8, 1}, {2, 70001, 8, 1}, {1, 20000, 4, 1}};
-    for (uint32_t c = 0; c < sizeof(cases) / sizeof(*cases); c++) {
+/* Repeated integer keys create exact ties in both cache formats. */
+static void test_metal_m5_dsa_exact(void) {
+    enum { ID = 128, K = 2048, PATTERNS = 61 };
+    const uint32_t cases[][3] = {
+        {1, 20000, 8}, {2, 20000, 8}, {1, 9000, 8}, {2, 70001, 8}, {1, 20000, 4},
+        {128, 16387, 4}, {128, 16401, 8}, {129, 16401, 8}, {3, 131075, 8},
+    };
+    for (uint32_t test = 0; test < 2 * (sizeof(cases) / sizeof(*cases)); test++) {
+        const uint32_t c = test / 2;
         const uint32_t T = cases[c][0], width = cases[c][1], IH = cases[c][2], pos0 = width - T;
-        const bool f16 = cases[c][3];
+        const bool f16 = test % 2;
         ds4_gpu_tensor *qi = ds4_gpu_tensor_alloc((uint64_t)T * IH * ID * sizeof(float));
         ds4_gpu_tensor *wi = ds4_gpu_tensor_alloc((uint64_t)T * IH * sizeof(float));
-        ds4_gpu_tensor *keys = ds4_gpu_tensor_alloc((uint64_t)width * ID * sizeof(float));
+        ds4_gpu_tensor *keys = ds4_gpu_tensor_alloc((uint64_t)width * ID * (f16 ? sizeof(__fp16) : sizeof(float)));
         ds4_gpu_tensor *scores = ds4_gpu_tensor_alloc((uint64_t)T * width * sizeof(float));
         ds4_gpu_tensor *sel = ds4_gpu_tensor_alloc((uint64_t)T * K * sizeof(int32_t));
         int64_t *exact = malloc((size_t)width * sizeof(int64_t));
@@ -5502,9 +5495,11 @@ static void test_metal_m5_dsa_decode_exact(void) {
             for (uint32_t i = 0; i < T * IH * ID; i++) q[i] = (float)((i * 7u + c) % 5u) - 2.0f;
             for (uint32_t i = 0; i < T * IH; i++) w[i] = (float)(1u + i % 3u);
             for (uint32_t j = 0; j < width; j++) {
+                const uint32_t p = (j * 2654435761u) % PATTERNS;
                 for (uint32_t d = 0; d < ID; d++) {
-                    if (f16) ((__fp16 *)k)[(uint64_t)j * ID + d] = (__fp16)test_m5_dsa_key(j, d);
-                    else k[(uint64_t)j * ID + d] = test_m5_dsa_key(j, d);
+                    float key = p < PATTERNS / 2 ? 0.0f : (float)((p * 31u + d * 17u) % 5u) - 2.0f;
+                    if (f16) ((__fp16 *)k)[(uint64_t)j * ID + d] = (__fp16)key;
+                    else k[(uint64_t)j * ID + d] = key;
                 }
             }
             TEST_ASSERT(ds4_gpu_m5_dsa_select_tensor(sel, scores, qi, wi, keys, T, pos0, IH, ID, K, f16));
@@ -5514,14 +5509,21 @@ static void test_metal_m5_dsa_decode_exact(void) {
             uint32_t score_bad = 0, sel_bad = 0;
             for (uint32_t t = 0; t < T; t++) {
                 const uint32_t n = pos0 + t + 1;
-                for (uint32_t j = 0; j < n; j++) {
+                int64_t pattern_scores[PATTERNS];
+                for (uint32_t p = 0; p < PATTERNS; p++) {
                     int64_t s = 0;
                     for (uint32_t h = 0; h < IH; h++) {
                         int64_t dot = 0;
-                        for (uint32_t d = 0; d < ID; d++)
-                            dot += (int64_t)q[(t * IH + h) * ID + d] * (int64_t)test_m5_dsa_key(j, d);
+                        for (uint32_t d = 0; d < ID; d++) {
+                            int key = p < PATTERNS / 2 ? 0 : (int)((p * 31u + d * 17u) % 5u) - 2;
+                            dot += (int64_t)q[(t * IH + h) * ID + d] * key;
+                        }
                         s += (int64_t)w[t * IH + h] * (dot > 0 ? dot : 0);
                     }
+                    pattern_scores[p] = s;
+                }
+                for (uint32_t j = 0; j < n; j++) {
+                    const int64_t s = pattern_scores[(j * 2654435761u) % PATTERNS];
                     exact[j] = sorted[j] = s;
                     const float ref = (float)s / sqrtf((float)(IH * ID));
                     score_bad += fabsf(got_score[(uint64_t)t * width + j] - ref) > 1e-6f * fmaxf(1.0f, ref);
@@ -5537,7 +5539,7 @@ static void test_metal_m5_dsa_decode_exact(void) {
                 sel_bad += memcmp(got + (uint64_t)t * K, want, K * sizeof(int32_t)) != 0;
             }
             if (score_bad || sel_bad)
-                fprintf(stderr, "ds4-test: M5 DSA decode rows=%u keys=%u heads=%u f16=%d score mismatches=%u selection mismatches=%u\n",
+                fprintf(stderr, "ds4-test: M5 DSA rows=%u keys=%u heads=%u f16=%d score mismatches=%u selection mismatches=%u\n",
                         T, width, IH, f16, score_bad, sel_bad);
             TEST_ASSERT(score_bad == 0 && sel_bad == 0);
         }
@@ -5562,7 +5564,7 @@ static void test_metal_kernel_group(void) {
     test_dspark_cache_window_crop();
     test_metal_q8_0_decode_pair_exact();
 #if defined(__APPLE__)
-    test_metal_m5_dsa_decode_exact();
+    test_metal_m5_dsa_exact();
     test_metal_f16_compressor_pair_state_store_exact();
     test_metal_compressor_ape_add_exact();
     test_metal_compressor_ratio4_pack_exact();
