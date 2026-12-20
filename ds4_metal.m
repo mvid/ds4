@@ -55030,10 +55030,19 @@ enum {
     M5_K_DSA_SCORES_MM_FLASH,
     M5_K_DSA_SCORES_NANO,
     M5_K_DSA_SCORES_FLASH,
-    M5_K_DSA_HIST,
+    M5_K_DSA_BLOCK_HIST,
     M5_K_DSA_CUT,
     M5_K_DSA_EMIT,
+    M5_K_DSA_SCORES_MM128,
+    M5_K_DSA_SCORES_MM_QUERY_FIRST,
     M5_K_DSA_SELECT,
+    M5_K_DSA_SELECT1024,
+    M5_K_DSA_SCORES_ROWS4,
+    M5_K_DSA_SCORES_ROWS8,
+    M5_K_DSA_HIST,
+    M5_K_DSA_PICK,
+    M5_K_DSA_COUNT,
+    M5_K_DSA_WRITE,
     M5_K_ATTN_NOPE_MQA,
     M5_K_ATTN_PAIR,
     M5_K_ATTN_QUAD,
@@ -55084,10 +55093,19 @@ static const char *const m5_kernel_names[M5_K_COUNT] = {
     "kernel_m5_dsa_scores_mm_flash",
     "kernel_m5_dsa_scores_nano",
     "kernel_m5_dsa_scores_flash",
-    "kernel_m5_dsa_hist",
+    "kernel_m5_dsa_block_hist",
     "kernel_m5_dsa_cut",
     "kernel_m5_dsa_emit",
+    "kernel_m5_dsa_scores_mm128",
+    "kernel_m5_dsa_scores_mm_query_first",
     "kernel_m5_dsa_select",
+    "kernel_m5_dsa_select1024",
+    "kernel_m5_dsa_scores_rows4",
+    "kernel_m5_dsa_scores_rows8",
+    "kernel_m5_dsa_hist",
+    "kernel_m5_dsa_pick",
+    "kernel_m5_dsa_count",
+    "kernel_m5_dsa_write",
     "kernel_m5_attn_nope_mqa",
     "kernel_m5_attn_pair",
     "kernel_m5_attn_quad",
@@ -55121,8 +55139,23 @@ static const char *const m5_kernel_names[M5_K_COUNT] = {
 
 static id<MTLComputePipelineState> g_m5_pipelines[M5_K_COUNT];
 
+/* Split top-k state: per row a threshold, the ties still needed and a
+ * 256-bin histogram, then each group's winner counts. Sized once for the
+ * largest split, because command buffers keep unretained references. */
+enum { M5_DSA_SPLIT_ROWS = 32, M5_DSA_SPLIT_GROUPS = 256 };
+static ds4_gpu_tensor *g_m5_dsa_state, *g_m5_dsa_counts;
+
 static void m5_release_pipelines(void) {
     for (unsigned i = 0; i < M5_K_COUNT; i++) g_m5_pipelines[i] = nil;
+    ds4_gpu_tensor_free(g_m5_dsa_state);
+    ds4_gpu_tensor_free(g_m5_dsa_counts);
+    g_m5_dsa_state = g_m5_dsa_counts = NULL;
+}
+
+/* Inside a concurrent section, order a dispatch after the ones that wrote its inputs. */
+static void m5_order_after_previous(void) {
+    if (g_batch_encoder_concurrent && g_batch_enc && g_batch_enc.dispatchType == MTLDispatchTypeConcurrent)
+        [g_batch_enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 }
 
 static int m5_dispatch(int kernel, const void *args, size_t args_len,
@@ -55392,32 +55425,45 @@ int ds4_gpu_m5_dsa_select_tensor(
     }
     const uint32_t width = pos0 + n_tokens;
     if (width <= top_k) return 1; /* dense causal attention ignores sel */
-    // Flash and Nano share the 64-key tile. Only the number of queries
-    // per tile changes. The Flash index and KV buffers also live on the GPU
-    // when the routed experts are streamed.
-    const bool flash = idx_heads == 8u && !ds4_gpu_tp_world_is_two();
-    const bool tiled = (flash || (idx_heads == 4u && !g_ssd_streaming_mode)) &&
-                       idx_head_dim == 128u && top_k == 2048u && ds4_gpu_device_name_contains("M1 Max");
+    /* M1 Max keeps the index on the GPU even when Flash streams experts. */
+    const bool m1_max = ds4_gpu_device_name_contains("M1 Max");
+    const bool flash = idx_heads == 8u;
+    const bool tiled = m1_max && idx_head_dim == 128u && top_k == 2048u &&
+                       (flash ? !ds4_gpu_tp_world_is_two() : idx_heads == 4u && !g_ssd_streaming_mode);
     const bool decode = tiled && n_tokens <= 2u && pos0 >= top_k;
-    const uint32_t nq = flash ? 8u : 16u;
     if (decode) {
         if (!m5_dispatch(flash ? M5_K_DSA_SCORES_FLASH : M5_K_DSA_SCORES_NANO, &args, sizeof(args), b, 4,
                          MTLSizeMake((width + 7u) / 8u, 1, 1), MTLSizeMake(256, 1, 1))) return 0;
     } else if (tiled && (flash ? (n_tokens >= 96u && width - top_k >= 96u) : n_tokens >= 16u)) {
+        const uint32_t nq = flash ? 8u : 16u;
         if (!m5_dispatch(flash ? M5_K_DSA_SCORES_MM_FLASH : M5_K_DSA_SCORES_MM_4X4,
                          &args, sizeof(args), b, 4,
                          MTLSizeMake((width + 63) / 64, (n_tokens + nq - 1) / nq, 1),
                          MTLSizeMake(128, 1, 1))) return 0;
     } else if (width >= 32 && n_tokens >= 8 && idx_head_dim == 128 && (idx_heads == 4 || idx_heads == 8)) {
-        const uint32_t nq = 32 / idx_heads;
-        if (!m5_dispatch(M5_K_DSA_SCORES_MM, &args, sizeof(args), b, 4,
-                         MTLSizeMake((width + 31) / 32, (n_tokens + nq - 1) / nq, 1),
-                         MTLSizeMake(128, 1, 1))) return 0;
+        /* At 1M keys the score buffer fits only 32 rows. Size the grid by
+         * score count, but avoid repeating queries in a partial wide tile. */
+        const uint32_t wide_nq = 128u / idx_heads;
+        const bool wide = !m1_max && width >= 16384 && n_tokens % wide_nq == 0 &&
+                          (uint64_t)width * n_tokens >= 16384u * 128u;
+        const uint32_t nq = wide ? wide_nq : 32u / idx_heads;
+        const uint32_t keys = (width + 31) / 32, queries = (n_tokens + nq - 1) / nq;
+        int kernel = wide ? M5_K_DSA_SCORES_MM128 : M5_K_DSA_SCORES_MM;
+        MTLSize grid = MTLSizeMake(keys, queries, 1);
+        /* On M5 Ultra, group adjacent queries before the key tile leaves cache. */
+        if (!wide && width >= 524288 && n_tokens >= 32 && ds4_gpu_device_name_contains("M5 Ultra")) {
+            kernel = M5_K_DSA_SCORES_MM_QUERY_FIRST;
+            grid = MTLSizeMake(queries, keys, 1);
+        }
+        if (!m5_dispatch(kernel, &args, sizeof(args), b, 4, grid, MTLSizeMake(128, 1, 1))) return 0;
+    } else if (!m1_max && idx_head_dim == 128 && (idx_heads == 4 || idx_heads == 8)) {
+        const uint32_t groups = (width + 7u) / 8u < 1024u ? (width + 7u) / 8u : 1024u;
+        if (!m5_dispatch(idx_heads == 4 ? M5_K_DSA_SCORES_ROWS4 : M5_K_DSA_SCORES_ROWS8, &args, sizeof(args), b, 4,
+                         MTLSizeMake(groups, n_tokens, 1), MTLSizeMake(256, 1, 1))) return 0;
     } else if (!m5_dispatch(M5_K_DSA_SCORES, &args, sizeof(args), b, 4,
                      MTLSizeMake((width + 7u) / 8u, n_tokens, 1), MTLSizeMake(256, 1, 1))) return 0;
-    // The usual prefill workspace has room after one or two decode rows.
-    // Leave short prompts, concurrent encoders and tight buffers on the
-    // original path. No new allocation or CPU readback is needed.
+
+    /* The M1 Max split uses private block histograms after the score rows. */
     if (decode && width >= 16384u && g_batch_cb && !g_batch_encoder_concurrent) {
         const uint32_t blocks = 32u;
         const uint64_t off = (uint64_t)n_tokens * width * sizeof(float);
@@ -55431,15 +55477,64 @@ int ds4_gpu_m5_dsa_select_tensor(
             const MTLSize tg = MTLSizeMake(256, 1, 1);
             for (int shift = 24; shift >= 0; shift -= 8) {
                 step.shift = (uint32_t)shift;
-                if (!m5_dispatch(M5_K_DSA_HIST, &step, sizeof(step), split, 2, grid, tg) ||
+                if (!m5_dispatch(M5_K_DSA_BLOCK_HIST, &step, sizeof(step), split, 2, grid, tg) ||
                     !m5_dispatch(M5_K_DSA_CUT, &step, sizeof(step), split + 1, 1,
                                  MTLSizeMake(n_tokens, 1, 1), tg)) return 0;
             }
             return m5_dispatch(M5_K_DSA_EMIT, &step, sizeof(step), split, 3, grid, tg);
         }
     }
-    return m5_dispatch(M5_K_DSA_SELECT, &args, sizeof(args), b + 3, 2,
-                       MTLSizeMake(n_tokens, 1, 1), MTLSizeMake(256, 1, 1));
+    /* At 32 rows splitting still pays on M5 Ultra, but slows down M5 Max. */
+    const bool split = n_tokens <= 2 ? width >= 16384 :
+        width >= 32768 && n_tokens <= M5_DSA_SPLIT_ROWS &&
+        (ds4_gpu_device_name_contains("M5 Ultra") ||
+         (n_tokens <= 16 && ds4_gpu_device_name_contains("M5 Max")));
+    if (m1_max || !split) {
+        m5_order_after_previous();
+        bool wide = false;
+        if (!m1_max && width >= 131072) {
+            @autoreleasepool {
+                id<MTLComputePipelineState> __strong *p = &g_m5_pipelines[M5_K_DSA_SELECT1024];
+                if (!*p) *p = ds4_gpu_get_pipeline(m5_kernel_names[M5_K_DSA_SELECT1024]);
+                wide = *p && (*p).maxTotalThreadsPerThreadgroup >= 1024u;
+            }
+        }
+        return m5_dispatch(wide ? M5_K_DSA_SELECT1024 : M5_K_DSA_SELECT, &args, sizeof(args), b + 3, 2,
+                           MTLSizeMake(n_tokens, 1, 1), MTLSizeMake(wide ? 1024 : 256, 1, 1));
+    }
+
+    /* One threadgroup per row leaves most of the GPU idle during decode.
+     * Split each row into position ranges; every pass keeps the result exact. */
+    const uint64_t state_bytes = (uint64_t)M5_DSA_SPLIT_ROWS * 258u * sizeof(uint32_t);
+    const uint64_t count_bytes = (uint64_t)M5_DSA_SPLIT_ROWS * M5_DSA_SPLIT_GROUPS * 2u * sizeof(uint32_t);
+    if (!g_m5_dsa_state) {
+        g_m5_dsa_state = ds4_gpu_tensor_alloc(state_bytes);
+        g_m5_dsa_counts = ds4_gpu_tensor_alloc(count_bytes);
+        if (!g_m5_dsa_state || !g_m5_dsa_counts) return 0;
+        /* kernel_m5_dsa_pick clears each histogram after reading it. */
+        memset(ds4_gpu_tensor_contents(g_m5_dsa_state), 0, state_bytes);
+    }
+    qwen4_bind s[4] = {b[3], {0}, {0}, b[4]};
+    if (!qwen4_bind_tensor(&s[1], g_m5_dsa_state, state_bytes, "m5 dsa state") ||
+        !qwen4_bind_tensor(&s[2], g_m5_dsa_counts, count_bytes, "m5 dsa counts")) return 0;
+    const uint32_t groups = (width + 4095u) / 4096u < M5_DSA_SPLIT_GROUPS
+        ? (width + 4095u) / 4096u : M5_DSA_SPLIT_GROUPS;
+    const MTLSize grid = MTLSizeMake(groups, n_tokens, 1), tg = MTLSizeMake(256, 1, 1);
+    struct { uint32_t n_tokens, pos0, idx_heads, idx_head_dim, top_k, shift; } pass = {
+        n_tokens, pos0, idx_heads, idx_head_dim, top_k, 24
+    };
+    for (; ; pass.shift -= 8) {
+        m5_order_after_previous();
+        if (!m5_dispatch(M5_K_DSA_HIST, &pass, sizeof(pass), s, 2, grid, tg)) return 0;
+        m5_order_after_previous();
+        if (!m5_dispatch(M5_K_DSA_PICK, &pass, sizeof(pass), s + 1, 1,
+                         MTLSizeMake(n_tokens, 1, 1), MTLSizeMake(32, 1, 1))) return 0;
+        if (pass.shift == 0) break;
+    }
+    m5_order_after_previous();
+    if (!m5_dispatch(M5_K_DSA_COUNT, &args, sizeof(args), s, 3, grid, tg)) return 0;
+    m5_order_after_previous();
+    return m5_dispatch(M5_K_DSA_WRITE, &args, sizeof(args), s, 4, grid, tg);
 }
 
 int ds4_gpu_m5_attn_nope_mqa_tensor(
