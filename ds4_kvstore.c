@@ -12,6 +12,7 @@
 #include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -1054,6 +1055,17 @@ bool ds4_kvstore_store_live_prefix_text(ds4_kvstore *kc,
         ok = fseeko(fp, 0, SEEK_SET) == 0 &&
              fwrite(h, 1, sizeof(h), fp) == sizeof(h) && fflush(fp) == 0;
     }
+    /* Flush the backfilled header and payload before eviction or publication. */
+    if (ok && fsync(fileno(fp)) != 0) ok = false;
+#if defined(__APPLE__) && !defined(F_FULLFSYNC)
+#error "F_FULLFSYNC is required on Apple platforms"
+#endif
+#if defined(F_FULLFSYNC)
+    if (ok && fcntl(fileno(fp), F_FULLFSYNC) != 0) {
+        if (errno == EINVAL || errno == ENOTSUP || errno == EOPNOTSUPP) errno = 0;
+        else ok = false;
+    }
+#endif
     int saved_errno = save_err[0] ? 0 : errno;
     if (fclose(fp) != 0) {
         if (!saved_errno && !save_err[0]) saved_errno = errno;
