@@ -55431,7 +55431,11 @@ int ds4_gpu_m5_dsa_select_tensor(
     const bool tiled = m1_max && idx_head_dim == 128u && top_k == 2048u &&
                        (flash ? !ds4_gpu_tp_world_is_two() : idx_heads == 4u && !g_ssd_streaming_mode);
     const bool decode = tiled && n_tokens <= 2u && pos0 >= top_k;
-    if (decode) {
+    /* Sharing each key across two rows costs more than it saves at eight heads on M5 Max. */
+    const bool share_keys = n_tokens == 2 && width >= 262144 && pos0 >= top_k &&
+        idx_head_dim == 128 && (idx_heads == 4 || idx_heads == 8) &&
+        (ds4_gpu_device_name_contains("M5 Ultra") || (idx_heads == 4 && ds4_gpu_device_name_contains("M5 Max")));
+    if (decode || share_keys) {
         if (!m5_dispatch(flash ? M5_K_DSA_SCORES_FLASH : M5_K_DSA_SCORES_NANO, &args, sizeof(args), b, 4,
                          MTLSizeMake((width + 7u) / 8u, 1, 1), MTLSizeMake(256, 1, 1))) return 0;
     } else if (tiled && (flash ? (n_tokens >= 96u && width - top_k >= 96u) : n_tokens >= 16u)) {
