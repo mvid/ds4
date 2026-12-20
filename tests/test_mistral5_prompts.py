@@ -62,9 +62,14 @@ def cases():
     phrase = dict(type="text", text="Answer:  ")
     yield "thinking before tools", dict(messages=[user, dict(calls, content=[thought, phrase]), result, other], tools=[tool])
     yield "thinking between texts", dict(messages=[user, dict(role="assistant", content=[a, thought, b]), user])
+    yield "literal thinking markers", dict(messages=[user, dict(role="assistant", content="[THINK]quoted[/THINK]"), user])
+    yield "split thought after text", dict(messages=[user, dict(role="assistant", content="Opening"),
+                                                     dict(role="assistant", content=[thought, phrase]), user])
     for label, content in [("plain prefix", "Answer:  "), ("quoted prefix", quote),
                            ("closed prefix", [thought, phrase]), ("open prefix", [dict(thought, closed=False)])]:
         yield label, dict(messages=[user, dict(role="assistant", content=content, prefix=True)])
+        yield label + " without thinking", dict(model="mistral-5-mini-chat",
+                                               messages=[user, dict(role="assistant", content=content, prefix=True)])
     one = dict(calls, content=quote, tool_calls=[first])
     two = dict(calls, content="Next", tool_calls=[second])
     yield "split assistant calls", dict(messages=[user, one, two, other, result], tools=[tool])
@@ -135,7 +140,7 @@ def dump_ids(tmp, vocab, text, control):
     dump = run([DS4_BIN, "--cpu", "-m", str(vocab), "--dump-tokens", *args, "-p", text],
                env={"DS4_LOCK_FILE": str(tmp / "dump.lock")})
     ids = json.loads(dump.stdout.splitlines()[0])
-    return ids if control else ids[2:-1]  # Remove <s>[INST] and [/INST].
+    return ids if control else ids[2:-3]  # Remove <s>[INST] and [/INST][THINK][/THINK].
 
 
 def main(tekken):
@@ -146,6 +151,9 @@ def main(tekken):
     tok = MistralTokenizer.from_file(tekken)
     codec = tok.instruct_tokenizer.tokenizer
     assert codec.version == "v15", codec.version
+    think = codec.get_special_token("[THINK]")
+    closed = [think, codec.get_special_token("[/THINK]")]
+    starts = {codec.get_special_token("[/INST]"), codec.get_special_token("[/TOOL_RESULTS]")}
     with tempfile.TemporaryDirectory() as directory:
         tmp = Path(directory)
         trace, vocab = tmp / "trace", tmp / "vocab.gguf"
@@ -158,12 +166,21 @@ def main(tekken):
             for n, (label, body) in enumerate(cases(), 1):
                 model_id = body.pop("model", "mistral-5-mini")
                 ids = tok.encode_chat_completion(ChatCompletionRequest(**body)).tokens
+                # ds4 adds an empty block to completed turns without typed reasoning.
+                for i in range(len(ids) - 1, -1, -1):
+                    if ids[i] != codec.eos_id:
+                        continue
+                    start = next(j + 1 for j in range(i - 1, -1, -1) if ids[j] in starts)
+                    if think not in ids[start:i]:
+                        ids[start:start] = closed
                 if model_id.endswith("-chat"):
                     start = ids.index(codec.get_special_token("[MODEL_SETTINGS]"))
                     end = ids.index(codec.get_special_token("[/MODEL_SETTINGS]"))
                     del ids[start:end + 1]
+                    if not body["messages"][-1].get("prefix"):
+                        ids.extend(closed)
                 elif not body["messages"][-1].get("prefix"):
-                    ids.append(codec.get_special_token("[THINK]"))
+                    ids.append(think)
                 expected = codec.decode(ids, special_token_policy=SpecialTokenPolicy.KEEP).encode()
                 request = dict(body, model=model_id, max_tokens=1, temperature=0)
                 reply = _http_json(base + "/chat/completions", request)
@@ -176,7 +193,8 @@ def main(tekken):
                 assert reply["usage"]["prompt_tokens"] == count, (label, reply["usage"], count)
                 # A raw CLI prompt treats every special spelling as control. Use chat
                 # tokenization for data fields that quote those same spellings.
-                if expected.count(b"[TOOL_CALLS]") > ids.count(codec.get_special_token("[TOOL_CALLS]")):
+                if any(expected.count(tag.encode()) > ids.count(codec.get_special_token(tag))
+                       for tag in ("[TOOL_CALLS]", "[THINK]")):
                     got = []
                     for control, group in groupby(ids, key=lambda i: i < special):
                         text = codec.decode(list(group), special_token_policy=SpecialTokenPolicy.KEEP)

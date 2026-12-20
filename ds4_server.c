@@ -3896,6 +3896,13 @@ static char *render_mistral5_chat(const chat_msgs *msgs, int start, const char *
         } else if (!strcmp(m->role, "assistant")) {
             const int first = i;
             while (i + 1 < views.len && !strcmp(ordered[i + 1]->role, "assistant")) i++;
+            const bool continuing = prefix && i == views.len - 1;
+            bool empty_think = !continuing;
+            for (int j = first; empty_think && j <= i; j++) {
+                const chat_msg *part = ordered[j];
+                if ((part->reasoning && *part->reasoning) || part->think_chunks.len) empty_think = false;
+            }
+            if (empty_think) buf_puts(&out, "[THINK][/THINK]");
             const size_t turn_start = out.len;
             size_t text = turn_start;
             for (int j = first; j <= i; j++) {
@@ -3927,7 +3934,6 @@ static char *render_mistral5_chat(const chat_msgs *msgs, int start, const char *
                 }
                 if (part->content) buf_puts(&out, part->content + at);
             }
-            const bool continuing = prefix && i == views.len - 1;
             if (continuing && text == turn_start) {
                 while (out.len > text && out.ptr[out.len - 1] == ' ') out.ptr[--out.len] = 0;
             }
@@ -3936,7 +3942,7 @@ static char *render_mistral5_chat(const chat_msgs *msgs, int start, const char *
             if (!continuing) buf_puts(&out, "</s>");
         }
     }
-    if (!prefix && ds4_think_mode_enabled(mode)) buf_puts(&out, "[THINK]");
+    if (!prefix) buf_puts(&out, ds4_think_mode_enabled(mode) ? "[THINK]" : "[THINK][/THINK]");
     free(ordered);
     free(views.v);
     chat_msgs_free(&fragments);
@@ -12888,7 +12894,7 @@ static char *build_invalid_tool_call_error_suffix(const request *r,
     if (r && r->model_syntax == SERVER_MODEL_SYNTAX_MISTRAL5)
         return xstrdup(ds4_think_mode_enabled(r->think_mode) ?
             "</s>[TOOL_RESULTS]Invalid tool call. Use [TOOL_CALLS]name[ARGS] followed by a JSON object.[/TOOL_RESULTS][THINK]" :
-            "</s>[TOOL_RESULTS]Invalid tool call. Use [TOOL_CALLS]name[ARGS] followed by a JSON object.[/TOOL_RESULTS]");
+            "</s>[TOOL_RESULTS]Invalid tool call. Use [TOOL_CALLS]name[ARGS] followed by a JSON object.[/TOOL_RESULTS][THINK][/THINK]");
     return build_invalid_dsml_tool_error_suffix(r, thinking, detail);
 }
 
@@ -13414,7 +13420,8 @@ static char *build_thinking_visible_text(const request *r,
         const size_t m5_len = strlen(m5_tag);
         if (pt_len < m5_len || memcmp(r->prompt_text + pt_len - m5_len, m5_tag, m5_len) != 0) return NULL;
         buf visible = {0};
-        buf_append(&visible, r->prompt_text, pt_len - m5_len);
+        buf_append(&visible, r->prompt_text, pt_len);
+        buf_puts(&visible, "[/THINK]");
         buf_puts(&visible, content ? content : "");
         buf_puts(&visible, "</s>");
         return buf_take(&visible);
@@ -19139,9 +19146,9 @@ static void test_mistral5_split_calls(void) {
     request r = {.model_syntax = SERVER_MODEL_SYNTAX_MISTRAL5};
     prepare_tool_replay(&s, &r, &msgs);
     char *prompt = render_mistral5_chat(&msgs, 0, NULL, NULL, DS4_THINK_NONE, false, NULL, NULL);
-    TEST_ASSERT(!strcmp(prompt, "<s>[INST]read[/INST]one\n\ntwo[TOOL_CALLS]a[ARGS]{ \"x\":1 }"
+    TEST_ASSERT(!strcmp(prompt, "<s>[INST]read[/INST][THINK][/THINK]one\n\ntwo[TOOL_CALLS]a[ARGS]{ \"x\":1 }"
                         "[TOOL_CALLS]b[ARGS]{}</s>[TOOL_RESULTS]A[/TOOL_RESULTS]"
-                        "[TOOL_RESULTS]B[/TOOL_RESULTS]"));
+                        "[TOOL_RESULTS]B[/TOOL_RESULTS][THINK][/THINK]"));
     free(prompt);
     chat_msgs_free(&msgs);
 
@@ -19154,8 +19161,8 @@ static void test_mistral5_split_calls(void) {
     TEST_ASSERT(parse_messages(&reversed, &msgs));
     prepare_tool_replay(&s, &r, &msgs);
     prompt = render_mistral5_chat(&msgs, 0, NULL, NULL, DS4_THINK_NONE, false, NULL, NULL);
-    TEST_ASSERT(!strcmp(prompt, "<s>[TOOL_CALLS]b[ARGS]{}[TOOL_CALLS]a[ARGS]{\"x\": 1}"
-                        "</s>[TOOL_RESULTS]B[/TOOL_RESULTS][TOOL_RESULTS]A[/TOOL_RESULTS]"));
+    TEST_ASSERT(!strcmp(prompt, "<s>[THINK][/THINK][TOOL_CALLS]b[ARGS]{}[TOOL_CALLS]a[ARGS]{\"x\": 1}"
+                        "</s>[TOOL_RESULTS]B[/TOOL_RESULTS][TOOL_RESULTS]A[/TOOL_RESULTS][THINK][/THINK]"));
     free(prompt);
     chat_msgs_free(&msgs);
 
@@ -19164,7 +19171,7 @@ static void test_mistral5_split_calls(void) {
     TEST_ASSERT(parse_messages(&subset, &msgs));
     prepare_tool_replay(&s, &r, &msgs);
     prompt = render_mistral5_chat(&msgs, 0, NULL, NULL, DS4_THINK_NONE, false, NULL, NULL);
-    TEST_ASSERT(!strcmp(prompt, "<s>[TOOL_CALLS]a[ARGS]{\"x\": 1}</s>"));
+    TEST_ASSERT(!strcmp(prompt, "<s>[THINK][/THINK][TOOL_CALLS]a[ARGS]{\"x\": 1}</s>[THINK][/THINK]"));
     free(prompt);
     chat_msgs_free(&msgs);
 
@@ -19174,7 +19181,7 @@ static void test_mistral5_split_calls(void) {
     TEST_ASSERT(parse_messages(&edit, &msgs));
     prepare_tool_replay(&s, &r, &msgs);
     prompt = render_mistral5_chat(&msgs, 0, NULL, NULL, DS4_THINK_NONE, false, NULL, NULL);
-    TEST_ASSERT(!strcmp(prompt, "<s>[TOOL_CALLS]a[ARGS]{\"x\": \"redblue [TOOL_CALLS]\"}</s>"));
+    TEST_ASSERT(!strcmp(prompt, "<s>[THINK][/THINK][TOOL_CALLS]a[ARGS]{\"x\": \"redblue [TOOL_CALLS]\"}</s>[THINK][/THINK]"));
     free(prompt);
     chat_msgs_free(&msgs);
     tool_memory_free(&s.tool_mem);
@@ -19217,6 +19224,17 @@ static void test_mistral5_tool_round_trip(void) {
     TEST_ASSERT(strstr(full, "[INST]Hi[/INST][THINK]plan[/THINK]ok[TOOL_CALLS]read[ARGS]"));
     char *tail = render_live_tool_tail_for_syntax(r.model_syntax, &msgs, 2, NULL, r.think_mode);
     TEST_ASSERT(!strcmp(tail, "</s>[TOOL_RESULTS]42[/TOOL_RESULTS][THINK]") && strstr(full, tail));
+    request rn = {.model_syntax = SERVER_MODEL_SYNTAX_MISTRAL5, .think_mode = DS4_THINK_NONE};
+    rn.prompt_text = render_mistral5_chat(&msgs, 0, NULL, NULL, rn.think_mode, false, NULL, NULL);
+    char *tail_nt = render_live_tool_tail_for_syntax(rn.model_syntax, &msgs, 2, NULL, rn.think_mode);
+    TEST_ASSERT(!strcmp(tail_nt, "</s>[TOOL_RESULTS]42[/TOOL_RESULTS][THINK][/THINK]"));
+    TEST_ASSERT(strstr(rn.prompt_text, tail_nt) && !thinking_state_from_prompt(&rn).inside);
+    TEST_ASSERT(strstr(rn.prompt_text, "[/INST][THINK]plan[/THINK]ok[TOOL_CALLS]"));
+    char *invalid = build_invalid_tool_call_error_suffix(&rn, NULL, NULL);
+    TEST_ASSERT(strstr(invalid, "[/TOOL_RESULTS][THINK][/THINK]"));
+    free(invalid);
+    free(tail_nt);
+    request_free(&rn);
     free(full); free(tail); free(suffix); free(content); free(reason);
     buf_free(&raw);
     tool_calls_free(&parsed);
@@ -19227,6 +19245,22 @@ static void test_mistral5_tool_round_trip(void) {
     TEST_ASSERT(!parse_mistral5_generated_message_ex(cut, &partial, false, &content, &reason, &parsed));
     TEST_ASSERT(!parsed.len);
     free(content); free(reason);
+    request_free(&r);
+}
+
+static void test_mistral5_visible_history(void) {
+    chat_msg items[] = {{.role="user", .content="Hi"}, {.role="assistant", .content="ans"},
+                        {.role="user", .content="Next"}};
+    chat_msgs msgs = {.v=items, .len=1};
+    request r = {.model_syntax = SERVER_MODEL_SYNTAX_MISTRAL5, .think_mode = DS4_THINK_HIGH};
+    r.prompt_text = render_mistral5_chat(&msgs, 0, NULL, NULL, r.think_mode, false, NULL, NULL);
+    char *visible = build_thinking_visible_text(&r, "ans");
+    TEST_ASSERT(visible && strstr(visible, "[/INST][THINK][/THINK]ans</s>"));
+    msgs.len = 3;
+    char *full = render_mistral5_chat(&msgs, 0, NULL, NULL, r.think_mode, false, NULL, NULL);
+    TEST_ASSERT(visible && !strncmp(full, visible, strlen(visible)));
+    free(full);
+    free(visible);
     request_free(&r);
 }
 
@@ -23550,7 +23584,8 @@ static void test_anthropic_tool_image_output(void) {
     char *tail = render_live_tool_tail_for_syntax(SERVER_MODEL_SYNTAX_MISTRAL5, &msgs, 0,
                                                   NULL, DS4_THINK_NONE);
     buf expected = {0};
-    buf_printf(&expected, "</s>[TOOL_RESULTS]%sread image[/TOOL_RESULTS]", msgs.v[0].images.v[0].marker);
+    buf_printf(&expected, "</s>[TOOL_RESULTS]%sread image[/TOOL_RESULTS][THINK][/THINK]",
+               msgs.v[0].images.v[0].marker);
     TEST_ASSERT(!strcmp(tail, expected.ptr));
     buf_free(&expected);
     free(tail);
@@ -23926,6 +23961,7 @@ static void ds4_server_unit_tests_run(void) {
     test_mistral5_literal_controls();
     test_mistral5_tool_round_trip();
     test_mistral5_split_calls();
+    test_mistral5_visible_history();
     test_render_qwen_chat_prompt_text();
     test_render_qwen_tool_round_trip();
     test_qwen_tool_visible_checkpoint_boundary();
