@@ -669,6 +669,9 @@ def test_metal_vs_cpu_parity(tmp: str) -> None:
         T = len(seq8)
 
         chunks = ("8", "3", "1") if quant == "f32" else ("8", "1")
+        if label == "m5_metal_f32_logit_dsa":
+            # Cache the whole dense prefix, then select from it on the first sparse row.
+            chunks += (str(m5c.mini_config(with_dsa=True)["dsa_top_k"]),)
         # The 256-column MXFP4 up kernel rounds activations to Q8 on CUDA.
         # Test both production MMQ and the unrounded FP32 path against CPU.
         mixed_cuda = gpu_flag == "--cuda" and exp_quant == "mxfp4-q2_k"
@@ -676,6 +679,8 @@ def test_metal_vs_cpu_parity(tmp: str) -> None:
             chunks += ("8-mmq", "1-mmq")
         if gpu_flag == "--cuda" and quant == "q8_0":
             chunks += ("8-quality", "1-quality")
+        if gpu_flag == "--metal" and label in ("m5_metal_f32_logit_dsa", "m5_metal_q8_mxfp4_exps"):
+            chunks += ("1-quality", "2-quality")
         mads = {}
         for ch in chunks:
             m_bin = os.path.join(tmp, f"{label}_m{ch}.bin")
@@ -692,6 +697,9 @@ def test_metal_vs_cpu_parity(tmp: str) -> None:
             )
             got = load_f32(m_bin)
             assert len(got) == len(cpu)
+            if ch == "2-quality":
+                single = load_f32(os.path.join(tmp, f"{label}_m1-quality.bin"))
+                assert got.tobytes() == single.tobytes(), f"{label}: paired logits differ from decode"
             mad = max(abs(a - b) for a, b in zip(cpu, got))
             coses = [cosine(cpu[t * V : (t + 1) * V], got[t * V : (t + 1) * V]) for t in range(T)]
             mean_cos = sum(coses) / len(coses)

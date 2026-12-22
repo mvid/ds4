@@ -4735,6 +4735,10 @@ void ds4_gpu_set_quality(bool quality) {
     g_quality_mode = quality ? 1 : 0;
 }
 
+bool ds4_gpu_quality_enabled(void) {
+    return g_quality_mode != 0;
+}
+
 void ds4_gpu_set_glm_model(bool enabled) {
     g_glm_model_mode = enabled ? 1 : 0;
 }
@@ -55015,11 +55019,13 @@ int ds4_gpu_qwen4_hc_mix_rows_tensor(ds4_gpu_tensor *mixed, const ds4_gpu_tensor
 enum {
     M5_K_EMBED = 0,
     M5_K_WR_READ_RMS,
+    M5_K_WR_READ_RMS3_WIDE,
     M5_K_WR_WRITE,
     M5_K_RMSNORM,
     M5_K_LAYERNORM,
     M5_K_SQRELU,
     M5_K_CONV1D_SILU,
+    M5_K_CONV4_QKV,
     M5_K_GDP_SCAN,
     M5_K_GDP_SCAN_SIMD,
     M5_K_GDP_GATED_RMS,
@@ -55035,7 +55041,15 @@ enum {
     M5_K_MOE_UP_SQRELU,
     M5_K_MOE_DOWN_ACCUM,
     M5_K_MOE_UP_MXFP4,
+    M5_K_MOE_UP_ORDER,
+    M5_K_MOE_UP_SPARSE,
     M5_K_MOE_DOWN_MXFP4,
+    M5_K_MUL_MV_F32_TOK,
+    M5_K_MUL_MV_F32_TOK_R4,
+    M5_K_EXPERT_MM64,
+    M5_K_EXPERT_MM_REG_MXFP4,
+    M5_K_EXPERT_MM_REG_Q2K,
+    M5_K_ATTN_QUAD,
     M5_K_DENSE_GEMV,
     M5_K_TP_FILTER,
     M5_K_VIS_ROTATE,
@@ -55046,11 +55060,13 @@ enum {
 static const char *const m5_kernel_names[M5_K_COUNT] = {
     "kernel_m5_embed_replicate",
     "kernel_m5_wr_read_rms",
+    "kernel_m5_wr_read_rms3_wide",
     "kernel_m5_wr_write",
     "kernel_m5_rmsnorm",
     "kernel_m5_layernorm",
     "kernel_m5_sqrelu",
     "kernel_m5_conv1d_silu",
+    "kernel_m5_conv4_qkv",
     "kernel_m5_gdp_scan",
     "kernel_m5_gdp_scan_simd",
     "kernel_m5_gdp_gated_rms",
@@ -55066,7 +55082,15 @@ static const char *const m5_kernel_names[M5_K_COUNT] = {
     "kernel_m5_moe_experts_up_sqrelu",
     "kernel_m5_moe_experts_down_accum",
     "kernel_m5_moe_up_sqrelu_mxfp4",
+    "kernel_m5_moe_up_order",
+    "kernel_m5_moe_up_sparse",
     "kernel_m5_moe_down_accum_mxfp4",
+    "kernel_m5_mul_mv_f32_4_tok",
+    "kernel_m5_mul_mv_f32_4_tok_r4",
+    "kernel_m5_expert_mm64",
+    "kernel_m5_expert_mm_reg_mxfp4",
+    "kernel_m5_expert_mm_reg_q2k",
+    "kernel_m5_attn_quad",
     "kernel_m5_dense_gemv",
     "kernel_m5_tp_filter_experts",
     "kernel_m5_vis_rotate",
@@ -55146,6 +55170,15 @@ int ds4_gpu_m5_embed_replicate_tensor(
                        MTLSizeMake((n_embd + 255u) / 256u, n_tokens, 1), MTLSizeMake(256, 1, 1));
 }
 
+static bool m5_wr_read_wide_ok(void) {
+    if (!g_initialized && !ds4_gpu_init()) return false;
+    @autoreleasepool {
+        id<MTLComputePipelineState> __strong *p = &g_m5_pipelines[M5_K_WR_READ_RMS3_WIDE];
+        if (!*p) *p = ds4_gpu_get_pipeline(m5_kernel_names[M5_K_WR_READ_RMS3_WIDE]);
+        return *p && (*p).maxTotalThreadsPerThreadgroup >= 1024u;
+    }
+}
+
 int ds4_gpu_m5_wr_read_rms_tensor(
         ds4_gpu_tensor *out, const ds4_gpu_tensor *R,
         const void *model_map, uint64_t model_size, uint64_t read_offset, uint64_t norm_offset,
@@ -55158,6 +55191,12 @@ int ds4_gpu_m5_wr_read_rms_tensor(
         !qwen4_bind_weight(&b[2], model_map, model_size, norm_offset, (uint64_t)n_embd * sizeof(float), "m5 norm") ||
         !qwen4_bind_tensor(&b[3], out, (uint64_t)n_tokens * n_embd * sizeof(float), "m5 wr_read out")) {
         return 0;
+    }
+    /* A decode row is one threadgroup; 256 threads leave it latency bound.
+     * The wide kernel strides by 1024, so it needs a pipeline that allows them. */
+    if (n_wr == 3u && n_tokens <= 2u && n_embd >= 1024u && n_embd <= 6144u && m5_wr_read_wide_ok()) {
+        return m5_dispatch(M5_K_WR_READ_RMS3_WIDE, &args, sizeof(args), b, 4,
+                           MTLSizeMake(n_tokens, 1, 1), MTLSizeMake(1024, 1, 1));
     }
     const NSUInteger tg = n_embd >= 256u ? 256u : 128u;
     return m5_dispatch(M5_K_WR_READ_RMS, &args, sizeof(args), b, 4,
@@ -55228,6 +55267,18 @@ int ds4_gpu_m5_sqrelu_tensor(ds4_gpu_tensor *x, uint32_t count, float clamp_scal
                        MTLSizeMake((count + 255u) / 256u, 1, 1), MTLSizeMake(256, 1, 1));
 }
 
+static bool m5_bind_conv(qwen4_bind *b, const ds4_gpu_m5_conv *p,
+        const void *model_map, uint64_t model_size, uint32_t n_tokens, uint32_t conv_k) {
+    const uint64_t row = (uint64_t)p->channels * sizeof(float);
+    const uint64_t hist = (conv_k > 1 ? conv_k - 1 : 1) * row;
+    return n_tokens && row && conv_k &&
+        qwen4_bind_tensor(&b[0], p->x, n_tokens * row, "m5 conv x") &&
+        qwen4_bind_weight(&b[1], model_map, model_size, p->cw_offset, conv_k * row, "m5 conv cw") &&
+        qwen4_bind_tensor(&b[2], p->hist, hist, "m5 conv hist") &&
+        qwen4_bind_tensor(&b[3], p->out, n_tokens * row, "m5 conv out") &&
+        qwen4_bind_tensor(&b[4], p->snap ? p->snap : p->hist, hist, "m5 conv snap");
+}
+
 int ds4_gpu_m5_conv1d_silu_tensor(
         ds4_gpu_tensor *out, ds4_gpu_tensor *hist, ds4_gpu_tensor *hist_snap_t0,
         const ds4_gpu_tensor *x,
@@ -55237,18 +55288,28 @@ int ds4_gpu_m5_conv1d_silu_tensor(
         n_tokens, channels, conv_k, hist_snap_t0 ? 1u : 0u
     };
     qwen4_bind b[5];
-    const uint64_t ht = conv_k > 1u ? (uint64_t)(conv_k - 1u) : 1u;
-    if (n_tokens == 0 || channels == 0 || conv_k == 0 ||
-        !qwen4_bind_tensor(&b[0], x, (uint64_t)n_tokens * channels * sizeof(float), "m5 conv x") ||
-        !qwen4_bind_weight(&b[1], model_map, model_size, cw_offset, (uint64_t)channels * conv_k * sizeof(float), "m5 conv cw") ||
-        !qwen4_bind_tensor(&b[2], hist, ht * channels * sizeof(float), "m5 conv hist") ||
-        !qwen4_bind_tensor(&b[3], out, (uint64_t)n_tokens * channels * sizeof(float), "m5 conv out") ||
-        !qwen4_bind_tensor(&b[4], hist_snap_t0 ? hist_snap_t0 : hist, ht * channels * sizeof(float), "m5 conv snap")) {
-        return 0;
-    }
+    const ds4_gpu_m5_conv p = {out, hist, hist_snap_t0, x, cw_offset, channels};
+    if (!m5_bind_conv(b, &p, model_map, model_size, n_tokens, conv_k)) return 0;
     const uint32_t tiles = conv_k == 4 && n_tokens >= 16 && !hist_snap_t0 ? (n_tokens + 7) / 8 : 1;
     return m5_dispatch(M5_K_CONV1D_SILU, &args, sizeof(args), b, 5,
                        MTLSizeMake((channels + 255u) / 256u, tiles, 1), MTLSizeMake(256, 1, 1));
+}
+
+int ds4_gpu_m5_conv4_qkv_tensor(const ds4_gpu_m5_conv qkv[3],
+        const void *model_map, uint64_t model_size, uint32_t n_tokens) {
+    struct { uint32_t n_tokens, channels[3], save_t0; } args = {n_tokens, {0}, qkv[0].snap != NULL};
+    qwen4_bind b[15];
+    uint64_t total = 0;
+    for (int i = 0; i < 3; i++) {
+        const ds4_gpu_m5_conv *p = &qkv[i];
+        if ((p->snap != NULL) != args.save_t0 ||
+            !m5_bind_conv(b + 5 * i, p, model_map, model_size, n_tokens, 4)) return 0;
+        args.channels[i] = p->channels;
+        total += p->channels;
+    }
+    if (total > UINT32_MAX) return 0;
+    return m5_dispatch(M5_K_CONV4_QKV, &args, sizeof(args), b, 15,
+                       MTLSizeMake((total + 255) / 256, 1, 1), MTLSizeMake(256, 1, 1));
 }
 
 int ds4_gpu_m5_gdp_scan_tensor(
@@ -55376,18 +55437,37 @@ int ds4_gpu_m5_attn_nope_mqa_tensor(
         !qwen4_bind_tensor(&b[4], out, (uint64_t)n_tokens * n_heads * head_dim * sizeof(float), "m5 attn out")) {
         return 0;
     }
-    const uint32_t parts = 8;
-    const uint64_t bytes = (uint64_t)n_tokens * n_heads * parts * 258 * sizeof(float);
-    if (head_dim == 256 && n_tokens <= 2 && pos0 + n_tokens > 256 && scratch && ds4_gpu_tensor_bytes(scratch) >= bytes) {
-        qwen4_bind merge[2];
-        merge[1] = b[4];
-        if (!qwen4_bind_tensor(&b[4], scratch, bytes, "m5 attn parts")) return 0;
-        merge[0] = b[4];
-        return m5_dispatch(M5_K_ATTN_NOPE_MQA, &args, sizeof(args), b, 5,
-                           MTLSizeMake(n_heads, n_tokens, parts), MTLSizeMake(256, 1, 1)) &&
-               m5_dispatch(M5_K_ATTN_MERGE, &parts, sizeof(parts), merge, 2,
-                           MTLSizeMake(n_heads * n_tokens, 1, 1), MTLSizeMake(256, 1, 1));
+    if (head_dim == 256 && n_tokens <= 2 && pos0 + n_tokens > 256 && scratch) {
+        const uint32_t parts = 8;
+        const uint64_t row_bytes = (uint64_t)n_heads * parts * 258 * sizeof(float);
+        const uint64_t capacity = ds4_gpu_tensor_bytes(scratch);
+        /* A verify pair must use the same softmax reduction as two single steps. */
+        if (g_quality_mode && capacity >= row_bytes && capacity < n_tokens * row_bytes) args.n_tokens = 1;
+        if (capacity >= args.n_tokens * row_bytes) {
+            qwen4_bind merge[2];
+            merge[1] = b[4];
+            if (!qwen4_bind_tensor(&b[4], scratch, args.n_tokens * row_bytes, "m5 attn parts")) return 0;
+            merge[0] = b[4];
+            for (uint32_t row = 0; row < n_tokens; row += args.n_tokens) {
+                if (row) {
+                    args.pos0++;
+                    b[0].off += (uint64_t)n_heads * head_dim * sizeof(float);
+                    b[3].off += (uint64_t)dsa_top_k * sizeof(int32_t);
+                    merge[1].off += (uint64_t)n_heads * head_dim * sizeof(float);
+                }
+                if (!m5_dispatch(M5_K_ATTN_NOPE_MQA, &args, sizeof(args), b, 5,
+                                 MTLSizeMake(n_heads, args.n_tokens, parts), MTLSizeMake(256, 1, 1)) ||
+                    !m5_dispatch(M5_K_ATTN_MERGE, &parts, sizeof(parts), merge, 2,
+                                 MTLSizeMake(n_heads * args.n_tokens, 1, 1), MTLSizeMake(256, 1, 1))) return 0;
+            }
+            return 1;
+        }
     }
+    static int quad = -1;
+    if (quad < 0) quad = !(getenv("DS4_M5_ATTN_QUAD") && getenv("DS4_M5_ATTN_QUAD")[0] == '0');
+    if (quad && head_dim == 256 && n_kv_heads == 1 && n_heads % 4 == 0 && n_tokens >= 32)
+        return m5_dispatch(M5_K_ATTN_QUAD, &args, sizeof(args), b, 5,
+                           MTLSizeMake(n_heads / 4, n_tokens, 1), MTLSizeMake(256, 1, 1));
     if (head_dim == 256 && n_kv_heads == 1 && n_heads % 2 == 0 && n_tokens >= 32)
         return m5_dispatch(M5_K_ATTN_PAIR, &args, sizeof(args), b, 5,
                            MTLSizeMake(n_heads / 2, n_tokens, 1), MTLSizeMake(256, 1, 1));
@@ -55458,6 +55538,49 @@ int ds4_gpu_m5_project_q8_tensor(
     }
 }
 
+/* F32 weights times n_tok activation rows, bit-identical per row to the
+ * plain vectorized matvec (kernel_mul_mv_f32_f32_4, nr0 = 2) that
+ * ds4_gpu_matmul_f32_tensor uses for n_tok > 8, but reading each weight block
+ * once per 8 rows. Returns 0 without encoding when the shape does not fit,
+ * including inputs wider than one block per lane. */
+int ds4_gpu_m5_matmul_f32_tok_tensor(
+        ds4_gpu_tensor *out, const void *model_map, uint64_t model_size, uint64_t weight_offset,
+        uint64_t in_dim, uint64_t out_dim, const ds4_gpu_tensor *x, uint64_t n_tok) {
+    if (n_tok <= 8u || n_tok > UINT32_MAX || in_dim < 32u || (in_dim % 4u) != 0 ||
+        (out_dim % 2u) != 0 || in_dim > UINT32_MAX || out_dim > UINT32_MAX) return 0;
+    const uint32_t nsg = (uint32_t)((in_dim + 127u) / 128u > 8u ? 8u : (in_dim + 127u) / 128u);
+    /* Exact only while each lane walks at most one 32-value block (one
+     * partial per lane, no cross-block sum): Metal compiles with fast math,
+     * so a second block's add may be associated differently than in
+     * kernel_mul_mv_f32_f32_4. Nano's 3072-wide gate fits; Flash's 5632 does
+     * not and keeps the per-row matvec. */
+    if (in_dim > 512u * nsg) return 0;
+    struct { uint32_t ne00, ne01, n_tok, nsg; uint64_t nb01; } args = {
+        (uint32_t)in_dim, (uint32_t)out_dim, (uint32_t)n_tok, nsg, in_dim * sizeof(float)
+    };
+    qwen4_bind b[3];
+    if (!qwen4_bind_weight(&b[0], model_map, model_size, weight_offset, in_dim * out_dim * sizeof(float), "m5 f32 tok w") ||
+        !qwen4_bind_tensor(&b[1], x, n_tok * in_dim * sizeof(float), "m5 f32 tok x") ||
+        !qwen4_bind_tensor(&b[2], out, n_tok * out_dim * sizeof(float), "m5 f32 tok out")) {
+        return 0;
+    }
+    /* Measured on M4 Pro only. DS4_M5_F32_TOK_R4=1 tries it on other GPUs, 0 disables it. */
+    static int r4 = -1;
+    if (r4 < 0) {
+        const char *v = getenv("DS4_M5_F32_TOK_R4");
+        r4 = v && *v ? v[0] != '0' : ds4_gpu_device_name_contains("M4");
+    }
+    if (r4 && in_dim % 512u == 0 && in_dim <= 4096u && out_dim % 4u == 0) {
+        args.nsg = (uint32_t)(in_dim / 512u);
+        return m5_dispatch(M5_K_MUL_MV_F32_TOK_R4, &args, sizeof(args), b, 3,
+                           MTLSizeMake((NSUInteger)(out_dim / 4u), (NSUInteger)((n_tok + 7u) / 8u), 1),
+                           MTLSizeMake(32, args.nsg, 1));
+    }
+    return m5_dispatch(M5_K_MUL_MV_F32_TOK, &args, sizeof(args), b, 3,
+                       MTLSizeMake((NSUInteger)(out_dim / 2u), (NSUInteger)((n_tok + 7u) / 8u), 1),
+                       MTLSizeMake(32, nsg, 1));
+}
+
 int ds4_gpu_m5_moe_router_tensor(
         ds4_gpu_tensor *top_idx, ds4_gpu_tensor *top_w, const ds4_gpu_tensor *logits,
         const void *model_map, uint64_t model_size, uint64_t bias_offset,
@@ -55488,7 +55611,21 @@ int ds4_gpu_m5_expert_mm_tensor(
     const uint32_t stride = qwen4_expert_row_bytes(type, cols);
     const uint64_t bytes = (uint64_t)n_weights * rows * stride;
     const uint64_t pairs = (uint64_t)tokens * top_k;
-    const uint32_t tiles = tokens >= 2048 ? 4u : tokens >= 512 ? 2u : 1u;
+    /* MXFP4 and Q2_K have a kernel without threadgroup staging. Its tiles are
+     * small, so split the busiest experts further. On by default where it was
+     * measured: Nano with SSD streaming on M4 Pro, resident Flash MXFP4 on
+     * M5 Ultra. DS4_M5_EXPERT_REG=1 tries it everywhere, 0 disables it. */
+    static int reg_env = -2, reg_m4, reg_m5u;
+    if (reg_env == -2) {
+        const char *v = getenv("DS4_M5_EXPERT_REG");
+        reg_env = v && *v ? v[0] != '0' : -1;
+        reg_m4 = ds4_gpu_device_name_contains("M4");
+        reg_m5u = ds4_gpu_device_name_contains("M5 Ultra");
+    }
+    const bool reg = (type == 39u || type == 10u) &&
+        (reg_env >= 0 ? reg_env : reg_m4 || (reg_m5u && type == 39u && !pool));
+    const uint32_t split = (tokens + 127u) / 128u;
+    const uint32_t tiles = reg ? (split > 8u ? split : 8u) : tokens >= 2048 ? 4u : tokens >= 512 ? 2u : 1u;
     struct {
         uint32_t tokens, top_k, cols, rows, type, stride, up, streamed, tiles;
         float clamp;
@@ -55502,8 +55639,43 @@ int ds4_gpu_m5_expert_mm_tensor(
         !(pool ? qwen4_bind_tensor(&b[4], pool, bytes, "m5 pool") :
                  qwen4_bind_weight(&b[4], map, size, offset, bytes, "m5 weights")) ||
         !qwen4_bind_tensor(&b[5], out, pairs * rows * 4, "m5 output")) return 0;
+    if (reg)
+        return m5_dispatch(type == 39u ? M5_K_EXPERT_MM_REG_MXFP4 : M5_K_EXPERT_MM_REG_Q2K, &args, sizeof(args), b, 6,
+                           MTLSizeMake((rows + 127u) / 128u, ne, tiles), MTLSizeMake(128, 1, 1));
+    static int r64 = -1;
+    if (r64 < 0) r64 = !(getenv("DS4_M5_EXPERT_R64") && getenv("DS4_M5_EXPERT_R64")[0] == '0');
+    if (r64 && rows % 64u == 0)
+        return m5_dispatch(M5_K_EXPERT_MM64, &args, sizeof(args), b, 6,
+                           MTLSizeMake(rows / 64u, ne, tiles), MTLSizeMake(256, 1, 1));
     return m5_dispatch(M5_K_EXPERT_MM, &args, sizeof(args), b, 6,
                        MTLSizeMake(rows / 32u, ne, tiles), MTLSizeMake(128, 1, 1));
+}
+
+ds4_gpu_tensor *ds4_gpu_m5_up_order(
+        const void *model_map, uint64_t model_size, uint64_t down_offset,
+        uint32_t n_experts, uint32_t latent_dim, uint32_t ff_exp) {
+    if (!n_experts || !latent_dim || !ff_exp || ff_exp % 32 || ff_exp > 8192) return NULL;
+    const uint32_t args[] = {latent_dim, ff_exp};
+    const uint64_t bytes = (uint64_t)n_experts * ff_exp * sizeof(uint16_t);
+    const uint64_t down_bytes = (uint64_t)n_experts * latent_dim * (ff_exp / 32) * 17;
+    qwen4_bind b[2];
+    if (!qwen4_bind_weight(&b[0], model_map, model_size, down_offset, down_bytes, "m5 down bank")) return NULL;
+    ds4_gpu_tensor *order = ds4_gpu_tensor_alloc_weights(bytes);
+    if (!order) return NULL;
+    if (!qwen4_bind_tensor(&b[1], order, bytes, "m5 up order") ||
+        !m5_dispatch(M5_K_MOE_UP_ORDER, args, sizeof(args), b, 2,
+                     MTLSizeMake(n_experts, 1, 1), MTLSizeMake(256, 1, 1))) {
+        ds4_gpu_tensor_free(order);
+        return NULL;
+    }
+    /* Keep the map only if at least half the experts skip an eighth of their rows. */
+    const uint16_t *rows = ds4_gpu_tensor_contents(order);
+    uint32_t sparse = 0;
+    for (uint32_t e = 0; e < n_experts; e++)
+        sparse += rows[(uint64_t)e * ff_exp + 7 * ff_exp / 8] >> 15;
+    if (2 * sparse >= n_experts) return order;
+    ds4_gpu_tensor_free(order);
+    return NULL;
 }
 
 int ds4_gpu_m5_moe_experts_up_sqrelu_tensor(
@@ -55511,6 +55683,16 @@ int ds4_gpu_m5_moe_experts_up_sqrelu_tensor(
         const void *model_map, uint64_t model_size, uint64_t w_up_offset, uint32_t weight_type,
         uint32_t n_tokens, uint32_t n_experts, uint32_t top_k,
         uint32_t latent_dim, uint32_t ff_exp, float clamp_scale) {
+    return ds4_gpu_m5_moe_up_ordered_tensor(h_out, latent, top_idx, model_map, model_size,
+        w_up_offset, weight_type, n_tokens, n_experts, top_k, latent_dim, ff_exp, clamp_scale, NULL);
+}
+
+int ds4_gpu_m5_moe_up_ordered_tensor(
+        ds4_gpu_tensor *h_out, const ds4_gpu_tensor *latent, const ds4_gpu_tensor *top_idx,
+        const void *model_map, uint64_t model_size, uint64_t w_up_offset, uint32_t weight_type,
+        uint32_t n_tokens, uint32_t n_experts, uint32_t top_k,
+        uint32_t latent_dim, uint32_t ff_exp, float clamp_scale, const ds4_gpu_tensor *order) {
+    if (order && (ff_exp % 32 || ff_exp > 8192)) return 0;
     const uint64_t row_bytes = qwen4_expert_row_bytes(weight_type, latent_dim);
     if (row_bytes == 0 || n_tokens == 0 || top_k == 0 || ff_exp == 0) return 0;
     const uint64_t exp_bytes = (uint64_t)ff_exp * row_bytes;
@@ -55521,7 +55703,7 @@ int ds4_gpu_m5_moe_experts_up_sqrelu_tensor(
         float clamp_scale;
         uint32_t pad1;
     } args = { n_tokens, top_k, latent_dim, ff_exp, weight_type, 0, row_bytes, exp_bytes, clamp_scale, 0 };
-    qwen4_bind b[4];
+    qwen4_bind b[5];
     if (!qwen4_bind_tensor(&b[0], latent, (uint64_t)n_tokens * latent_dim * sizeof(float), "m5 moe latent") ||
         !qwen4_bind_tensor(&b[1], top_idx, (uint64_t)n_tokens * top_k * sizeof(int32_t), "m5 moe top_idx") ||
         !qwen4_bind_weight(&b[2], model_map, model_size, w_up_offset, (uint64_t)n_experts * exp_bytes, "m5 moe w_up") ||
@@ -55529,7 +55711,8 @@ int ds4_gpu_m5_moe_experts_up_sqrelu_tensor(
         return 0;
     }
     if (weight_type == 39u && (latent_dim & 31u) == 0u) {
-        return m5_dispatch(M5_K_MOE_UP_MXFP4, &args, sizeof(args), b, 4,
+        if (order && !qwen4_bind_tensor(&b[4], order, (uint64_t)n_experts * ff_exp * 2, "m5 up order")) return 0;
+        return m5_dispatch(order ? M5_K_MOE_UP_SPARSE : M5_K_MOE_UP_MXFP4, &args, sizeof(args), b, order ? 5 : 4,
                            MTLSizeMake((ff_exp + 7u) / 8u, top_k, n_tokens), MTLSizeMake(32, 4, 1));
     }
     return m5_dispatch(M5_K_MOE_UP_SQRELU, &args, sizeof(args), b, 4,

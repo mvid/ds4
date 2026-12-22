@@ -347,6 +347,7 @@ void ds4_gpu_set_glm_model(bool enabled);
 void ds4_gpu_set_ssd_streaming(bool enabled);
 void ds4_gpu_set_glm_streaming_prefill_full_layer(bool enabled);
 #ifdef __APPLE__
+bool ds4_gpu_quality_enabled(void);
 int ds4_gpu_device_is_pre_m5_apple_silicon(void);
 /* M6 shares the M5 dispatch defaults and existing M5 rollback switches. */
 int ds4_gpu_device_is_m5_apple_silicon(void);
@@ -3931,6 +3932,16 @@ int ds4_gpu_m5_layernorm_tensor(
         const void *model_map, uint64_t model_size, uint64_t g_offset, uint64_t b_offset,
         uint32_t n_tokens, uint32_t dim, uint32_t dst_row_offset, float eps);
 int ds4_gpu_m5_sqrelu_tensor(ds4_gpu_tensor *x, uint32_t count, float clamp_scale);
+#ifdef __APPLE__
+typedef struct {
+    ds4_gpu_tensor *out, *hist, *snap;
+    const ds4_gpu_tensor *x;
+    uint64_t cw_offset;
+    uint32_t channels;
+} ds4_gpu_m5_conv;
+int ds4_gpu_m5_conv4_qkv_tensor(const ds4_gpu_m5_conv qkv[3],
+        const void *model_map, uint64_t model_size, uint32_t n_tokens);
+#endif
 int ds4_gpu_m5_conv1d_silu_tensor(
         ds4_gpu_tensor *out, ds4_gpu_tensor *hist, ds4_gpu_tensor *hist_snap_t0,
         const ds4_gpu_tensor *x,
@@ -3978,6 +3989,16 @@ int ds4_gpu_m5_expert_mm_tensor(
         const void *map, uint64_t size, uint64_t offset, uint32_t type,
         uint32_t n_weights, uint32_t ne, uint32_t tokens, uint32_t top_k,
         uint32_t cols, uint32_t rows, bool up, float clamp);
+#ifdef __APPLE__
+ds4_gpu_tensor *ds4_gpu_m5_up_order(
+        const void *model_map, uint64_t model_size, uint64_t down_offset,
+        uint32_t n_experts, uint32_t latent_dim, uint32_t ff_exp);
+int ds4_gpu_m5_moe_up_ordered_tensor(
+        ds4_gpu_tensor *h_out, const ds4_gpu_tensor *latent, const ds4_gpu_tensor *top_idx,
+        const void *model_map, uint64_t model_size, uint64_t w_up_offset, uint32_t weight_type,
+        uint32_t n_tokens, uint32_t n_experts, uint32_t top_k,
+        uint32_t latent_dim, uint32_t ff_exp, float clamp_scale, const ds4_gpu_tensor *order);
+#endif
 int ds4_gpu_m5_moe_experts_up_sqrelu_tensor(
         ds4_gpu_tensor *h_out, const ds4_gpu_tensor *latent, const ds4_gpu_tensor *top_idx,
         const void *model_map, uint64_t model_size, uint64_t w_up_offset, uint32_t weight_type,
@@ -4011,6 +4032,12 @@ int ds4_gpu_m5_dense_gemv_tensor(
         ds4_gpu_tensor *out, const ds4_gpu_tensor *x,
         const void *model_map, uint64_t model_size, uint64_t w_offset, uint32_t weight_type,
         uint32_t n_tokens, uint32_t in_dim, uint32_t out_dim);
+#ifdef __APPLE__
+/* Mistral 5 prefill: F32 weights times n_tok > 8 rows, bit-identical per row
+ * to ds4_gpu_matmul_f32_tensor. Returns 0 when the shape does not fit. */
+int ds4_gpu_m5_matmul_f32_tok_tensor(ds4_gpu_tensor *out, const void *model_map, uint64_t model_size,
+        uint64_t weight_offset, uint64_t in_dim, uint64_t out_dim, const ds4_gpu_tensor *x, uint64_t n_tok);
+#endif
 void ds4_gpu_m5_set_decode_pos_tensor(const ds4_gpu_tensor *d_pos0);
 
 /* Filter top-K expert indices/weights to a contiguous TP shard [exp_first, exp_first + exp_count).

@@ -3410,6 +3410,44 @@ static void test_metal_gathered_kv_stage_exact(void) {
     ds4_gpu_tensor_free(raw_base);
 }
 
+static void test_metal_m5_pair_one_row_scratch(void) {
+    enum { heads = 2, dim = 256, top = 257, pos = 258, width = heads * dim };
+    const size_t bytes = 2 * width * sizeof(float);
+    const size_t parts = heads * 8 * 258 * sizeof(float);
+    ds4_gpu_tensor *q = ds4_gpu_tensor_alloc(bytes);
+    ds4_gpu_tensor *kv = ds4_gpu_tensor_alloc((pos + 2) * dim * sizeof(float));
+    ds4_gpu_tensor *sel = ds4_gpu_tensor_alloc(2 * top * sizeof(int32_t));
+    ds4_gpu_tensor *out = ds4_gpu_tensor_alloc(bytes);
+    ds4_gpu_tensor *scratch = ds4_gpu_tensor_alloc(2 * parts);
+    ds4_gpu_tensor *one = ds4_gpu_tensor_view(scratch, 0, parts);
+    TEST_ASSERT(q && kv && sel && out && one);
+    if (q && kv && sel && out && one) {
+        float *x = ds4_gpu_tensor_contents(q), *keys = ds4_gpu_tensor_contents(kv);
+        int32_t *idx = ds4_gpu_tensor_contents(sel);
+        for (int i = 0; i < 2 * width; i++) x[i] = sinf(i * 0.07f);
+        for (int i = 0; i < (pos + 2) * dim; i++) keys[i] = cosf(i * 0.03f);
+        for (int i = 0; i < 2 * top; i++) idx[i] = i < top ? i : pos + 1 - (i - top);
+        float ref[2 * width], got[2 * width];
+        const bool quality = ds4_gpu_quality_enabled();
+        ds4_gpu_set_quality(true);
+        TEST_ASSERT(ds4_gpu_m5_attn_nope_mqa_tensor(out, scratch, q, kv, kv, sel,
+                                                   2, pos, heads, 1, dim, top));
+        TEST_ASSERT(ds4_gpu_tensor_read(out, 0, ref, bytes));
+        memset(ds4_gpu_tensor_contents(out), 0, bytes);
+        TEST_ASSERT(ds4_gpu_m5_attn_nope_mqa_tensor(out, one, q, kv, kv, sel,
+                                                   2, pos, heads, 1, dim, top));
+        TEST_ASSERT(ds4_gpu_tensor_read(out, 0, got, bytes));
+        TEST_ASSERT(!memcmp(ref, got, bytes));
+        ds4_gpu_set_quality(quality);
+    }
+    ds4_gpu_tensor_free(one);
+    ds4_gpu_tensor_free(scratch);
+    ds4_gpu_tensor_free(out);
+    ds4_gpu_tensor_free(sel);
+    ds4_gpu_tensor_free(kv);
+    ds4_gpu_tensor_free(q);
+}
+
 static void test_metal_contiguous_compressed_f16_attention_exact(void) {
     const uint32_t head_dim = 512;
     const uint32_t n_head = 2;
@@ -5009,6 +5047,86 @@ static void test_metal_router_simd_finalize_exact(void) {
     free(model_raw);
 }
 
+static void test_metal_m5_conv4_qkv(void) {
+    /* Unequal channel counts exercise both boundaries within one threadgroup. */
+    const uint32_t channels[] = {32, 96, 48};
+    const size_t page = (size_t)getpagesize();
+    float *weights = NULL;
+    TEST_ASSERT(posix_memalign((void **)&weights, page, page) == 0);
+    if (!weights) return;
+    for (size_t i = 0; i < page / sizeof(float); i++)
+        weights[i] = (float)((int)(i % 19) - 9) / 13.0f;
+    TEST_ASSERT(ds4_gpu_set_model_map(weights, page));
+    ds4_gpu_m5_conv a[3] = {0}, b[3] = {0};
+    for (int i = 0; i < 3; i++) {
+        const size_t row = channels[i] * sizeof(float);
+        ds4_gpu_tensor *x = ds4_gpu_tensor_alloc_managed(2 * row);
+        a[i] = (ds4_gpu_m5_conv){ds4_gpu_tensor_alloc_managed(2 * row),
+            ds4_gpu_tensor_alloc_managed(3 * row), ds4_gpu_tensor_alloc_managed(3 * row),
+            x, i * 1536u, channels[i]};
+        b[i] = (ds4_gpu_m5_conv){ds4_gpu_tensor_alloc_managed(2 * row),
+            ds4_gpu_tensor_alloc_managed(3 * row), ds4_gpu_tensor_alloc_managed(3 * row),
+            x, i * 1536u, channels[i]};
+        bool ok = x && a[i].out && a[i].hist && a[i].snap && b[i].out && b[i].hist && b[i].snap;
+        TEST_ASSERT(ok);
+        if (!ok) goto cleanup;
+        TEST_ASSERT(ds4_gpu_tensor_write(x, 0, weights + i * 31, 2 * row));
+        TEST_ASSERT(ds4_gpu_tensor_write(a[i].hist, 0, weights + 7, 3 * row));
+        TEST_ASSERT(ds4_gpu_tensor_write(b[i].hist, 0, weights + 7, 3 * row));
+        TEST_ASSERT(ds4_gpu_m5_conv1d_silu_tensor(a[i].out, a[i].hist, a[i].snap,
+                    x, weights, page, a[i].cw_offset, 2, channels[i], 4));
+    }
+    TEST_ASSERT(ds4_gpu_m5_conv4_qkv_tensor(b, weights, page, 2));
+    TEST_ASSERT(ds4_gpu_synchronize());
+    for (int i = 0; i < 3; i++) {
+        const size_t row = channels[i] * sizeof(float);
+        TEST_ASSERT(!memcmp(ds4_gpu_tensor_contents(a[i].out), ds4_gpu_tensor_contents(b[i].out), 2 * row));
+        TEST_ASSERT(!memcmp(ds4_gpu_tensor_contents(a[i].hist), ds4_gpu_tensor_contents(b[i].hist), 3 * row));
+        TEST_ASSERT(!memcmp(ds4_gpu_tensor_contents(a[i].snap), ds4_gpu_tensor_contents(b[i].snap), 3 * row));
+    }
+cleanup:
+    for (int i = 0; i < 3; i++) {
+        ds4_gpu_tensor_free((ds4_gpu_tensor *)a[i].x);
+        ds4_gpu_tensor_free(a[i].out); ds4_gpu_tensor_free(b[i].out);
+        ds4_gpu_tensor_free(a[i].hist); ds4_gpu_tensor_free(b[i].hist);
+        ds4_gpu_tensor_free(a[i].snap); ds4_gpu_tensor_free(b[i].snap);
+    }
+    free(weights);
+}
+
+/* One- and two-row reads use the wide kernel; three rows use the generic one.
+ * Both must give the same bits for the same row. */
+static void test_metal_m5_wr_read_wide(void) {
+    enum { E = 5632, ROWS = 3 };
+    const size_t page = (size_t)getpagesize();
+    const size_t model_bytes = (E + page / sizeof(float)) * sizeof(float);
+    float *model = NULL;
+    TEST_ASSERT(posix_memalign((void **)&model, page, model_bytes) == 0);
+    if (!model) return;
+    model[0] = 0.7f, model[1] = -1.3f, model[2] = 0.2f;
+    for (uint32_t d = 0; d < E; d++) model[4 + d] = (float)((int)(d % 23) - 11) / 17.0f;
+    TEST_ASSERT(ds4_gpu_set_model_map(model, model_bytes));
+    ds4_gpu_tensor *R = ds4_gpu_tensor_alloc((uint64_t)ROWS * 3 * E * sizeof(float));
+    ds4_gpu_tensor *wide = ds4_gpu_tensor_alloc((uint64_t)ROWS * E * sizeof(float));
+    ds4_gpu_tensor *base = ds4_gpu_tensor_alloc((uint64_t)ROWS * E * sizeof(float));
+    TEST_ASSERT(R && wide && base);
+    if (R && wide && base) {
+        float *r = ds4_gpu_tensor_contents(R);
+        for (uint32_t i = 0; i < ROWS * 3 * E; i++) r[i] = (float)((int)((i * 2654435761u) % 4001u) - 2000) / 997.0f;
+        TEST_ASSERT(ds4_gpu_m5_wr_read_rms_tensor(wide, R, model, model_bytes, 0, 4 * sizeof(float),
+                                                  2, E, 3, 1e-5f));
+        TEST_ASSERT(ds4_gpu_m5_wr_read_rms_tensor(base, R, model, model_bytes, 0, 4 * sizeof(float),
+                                                  ROWS, E, 3, 1e-5f));
+        TEST_ASSERT(ds4_gpu_synchronize());
+        TEST_ASSERT(!memcmp(ds4_gpu_tensor_contents(wide), ds4_gpu_tensor_contents(base),
+                            2 * E * sizeof(float)));
+    }
+    ds4_gpu_tensor_free(base);
+    ds4_gpu_tensor_free(wide);
+    ds4_gpu_tensor_free(R);
+    free(model);
+}
+
 static void test_metal_router_weights_batch_exact(void) {
     typedef struct {
         const char *name;
@@ -5289,6 +5407,7 @@ static void test_metal_kernel_group(void) {
     test_metal_inplace_rope_pair_exact();
     test_metal_contiguous_f32_f16_roundtrip_exact();
     test_metal_gathered_kv_stage_exact();
+    test_metal_m5_pair_one_row_scratch();
     test_metal_contiguous_compressed_f16_attention_exact();
     test_metal_compressed_selection_causality();
     test_metal_persistent_zero_attention_mask_exact();
@@ -5298,6 +5417,8 @@ static void test_metal_kernel_group(void) {
     test_metal_hc_rms_scale_project_f16_exact();
     test_metal_router_simd_finalize_exact();
     test_metal_router_weights_batch_exact();
+    test_metal_m5_conv4_qkv();
+    test_metal_m5_wr_read_wide();
 #endif
 }
 
